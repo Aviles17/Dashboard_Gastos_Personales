@@ -35,18 +35,39 @@ En Blob, la app espera el layout `azure://<container>/gold/<tabla>/...` (contene
 
 ### Inversiones
 
-La pestaña **Inversiones** lee sus posiciones desde un **Blob Storage aparte** del de gastos (`INVESTMENTS_CONTAINER`/`INVESTMENTS_PATH` en `dashboard.py`, por defecto `datalake/Dashboard_Finanzas_Personales`), en dos archivos CSV:
+La pestaña **Inversiones** lee sus posiciones desde un **Blob Storage aparte** del de gastos (`INVESTMENTS_CONTAINER`/`INVESTMENTS_PATH` en `dashboard.py`, por defecto `datalake/Dashboard_Finanzas_Personales`), en tres archivos CSV:
 
-| Archivo (Blob: `<container>/<path>/`) | Columnas |
-|---|---|
-| `Portafolio_Fijo.csv` (CDT / Bolsillos / Alcancías) | `Producto`, `Tipo`, `Entidad`, `Capital Invertido (COP)`, `TEA (%)`, `Moneda`, `Fecha Apertura`, `Fecha Vencimiento` (vacío si no aplica), `Notas` |
-| `Portafolio_Activo.csv` (acciones / ETF) | `Ticker`, `Nombre`, `Cantidad`, `Precio Entrada (USD)`, `Precio Actual (USD)`, `Fecha Entrada` (+ otras columnas del tracker de tesis que la app ignora: `Componente`, `Stop-Loss`, `Tesis Vinculada`, etc.) |
+| Archivo (Blob: `<container>/<path>/`) | Rol | Columnas |
+|---|---|---|
+| `Portafolio_Fijo.csv` (CDT / Bolsillos / Alcancías) | Estado actual | `Producto`, `Tipo`, `Entidad`, `Capital Invertido (COP)`, `TEA (%)`, `Moneda`, `Fecha Apertura`, `Fecha Vencimiento` (vacío si no aplica), `Notas` |
+| `Transacciones.csv` (bitácora de la cuenta de bróker) | **Fuente de verdad** de la renta variable | `Fecha`, `Ticker` (vacío en movimientos de solo efectivo), `Tipo` (`Aporte`/`Compra`/`Venta`/`Retiro`/`Dividendo`), `Componente`, `Cantidad`, `Precio (USD)`, `Comision (USD)`, `Monto Total (USD)`, `Regla Disparada`, `Saldo Efectivo Resultante (USD)`, `Tesis Vinculada`, `Notas` |
+| `Portafolio_Activo.csv` (acciones / ETF) | Foto del presente + control | `Ticker`, `Nombre`, `Cantidad`, `Precio Entrada (USD)`, `Precio Actual (USD)`, `Costo Total (USD)`, `Fecha Entrada` (+ columnas del tracker de tesis que la app ignora: `Componente`, `Stop-Loss`, `Tesis Vinculada`, etc.) |
 
-`investments_data.py` normaliza ambos a un esquema interno agnóstico de la fuente (pensado para poder reemplazar el CSV por tablas Gold reales sin tocar `dashboard.py`), y trae precios en vivo + la tasa USD/COP desde [Twelve Data](https://twelvedata.com/) (`/price`, `/exchange_rate`, `/time_series`). Si `TWELVE_DATA_API_KEY` no está seteada, o si Twelve Data cae, la app cae de vuelta al último precio guardado en el CSV — nunca rompe la pestaña.
+`Transacciones.csv` y `Portafolio_Activo.csv` se exportan de las hojas «Historial de Transacciones» y «Portafolio Activo» del libro `Portafolio_Activo.ods` (ver `01.Asesor_Inversiones/Documentacion_Referencial/diccionario_datos_portafolio.md`).
+
+### Por qué el ledger y no la foto
+
+`Portafolio_Activo.csv` colapsa cada posición en una fila: una cartera armada por **DCA** (varias compras a precios distintos) queda reducida a una cantidad y un costo promedio. Eso alcanza para saber *qué tengo hoy*, pero no para reconstruir el pasado: si se proyecta la cantidad de hoy hacia atrás, los ciclos viejos aparecen con capital que todavía no existía en la cuenta, y el mes en que entró una compra nueva registra el aporte como si fuera ganancia.
+
+Por eso la renta variable se deriva de `Transacciones.csv`. De ahí salen, ciclo por ciclo:
+
+- **Cantidad y costo base reales**, con costo promedio ponderado (el método de IBKR) y comisiones incluidas. Una venta parcial retira costo en proporción a las acciones vendidas.
+- **Valorización ajustada por flujos**: `valorización = valor_fin − valor_inicio − flujo_neto_de_capital`. Restar el flujo es lo que evita contar capital nuevo como rendimiento, y deja la pérdida/ganancia *realizada* en el ciclo en que ocurrió.
+- **Efectivo sin desplegar y dividendos**, que no aparecen en el valor de mercado de ninguna posición pero sí son parte del portafolio y del retorno.
+
+La identidad que debe cerrar siempre: `valor de mercado + efectivo − aportes netos = recaudo`.
+
+`Portafolio_Activo.csv` queda para los metadatos (nombre del activo, último precio conocido) y como **control de reconciliación**: en cada carga se comparan cantidad y costo base de las dos fuentes y, si divergen, la pestaña muestra una tabla con las diferencias en vez de reportar un número silenciosamente equivocado. Los dos archivos se mantienen a mano, así que desincronizarse es cuestión de tiempo.
+
+Si `Transacciones.csv` no está en el Blob, la app no se cae: avisa y calcula en **modo degradado** sobre la foto (histórico aproximado).
+
+`investments_data.py` normaliza todo a un esquema interno agnóstico de la fuente (pensado para poder reemplazar los CSV por tablas Gold reales sin tocar `dashboard.py`), y trae precios en vivo + la tasa USD/COP desde [Twelve Data](https://twelvedata.com/) (`/price`, `/exchange_rate`, `/time_series`). Si `TWELVE_DATA_API_KEY` no está seteada, o si Twelve Data cae, la app cae de vuelta al último precio guardado en el CSV — nunca rompe la pestaña.
 
 La tasa USD/COP en particular tiene una cadena de 3 respaldos, porque toda la conversión de la cartera variable depende de ella: (1) Twelve Data, (2) [open.er-api.com](https://www.exchangerate-api.com/docs/free) (fallback gratuito, sin API key), (3) un valor fijo configurable por `USD_COP_FALLBACK_RATE`. Solo si los 3 fallan la tarjeta muestra "No disponible".
 
 Las tarjetas de precio ("Valor de mercado") y de tasa USD/COP incluyen un indicador de frescura (punto verde/rojo + "hace X min") basado en el timestamp real del último fetch exitoso, no en cuándo se renderiza la página — así queda claro si el dato que se está mostrando es reciente o quedó pegado de un fetch viejo (ej. Twelve Data caído y cayendo al respaldo, o al CSV).
+
+Los KPIs de renta variable distinguen el **capital aportado** (aportes − retiros a la cuenta de bróker) del **costo base** de las posiciones vivas: el rendimiento se calcula sobre el primero, para que el efectivo que todavía no se desplegó no infle el porcentaje al quedar fuera del denominador.
 
 La renta variable se muestra en USD (su moneda nativa); para las tarjetas y gráficos que la combinan con la renta fija (en COP) se convierte con la tasa USD/COP del momento — si esa tasa no está disponible, la renta variable se excluye de esos totales combinados en vez de sumar montos en monedas distintas por error.
 
@@ -92,7 +113,8 @@ streamlit run dashboard.py
 Mismo patrón que arriba, pero para la pestaña Inversiones (Blob separado del de gastos):
 
 ```bash
-# Local / prueba: carpeta con Portafolio_Fijo.csv y Portafolio_Activo.csv
+# Local / prueba: carpeta con Portafolio_Fijo.csv, Portafolio_Activo.csv
+# y Transacciones.csv
 INVESTMENTS_LOCAL_PATH=./sample_investments
 
 # Producción (en vez de INVESTMENTS_LOCAL_PATH)
@@ -150,7 +172,7 @@ Si volvés a ver este error después de tocar `packages.txt` o `dashboard.py`, h
 ```
 .
 ├── dashboard.py                 # app de Streamlit (UI + carga de datos de gastos)
-├── investments_data.py          # carga/normaliza CSVs de inversión + Twelve Data (sin Streamlit)
+├── investments_data.py          # ledger de transacciones + normalización + Twelve Data (sin Streamlit)
 ├── requirements_dashboard.txt   # dependencias de Python
 ├── packages.txt                 # dependencias de sistema (apt) — ca-certificates para DuckDB+azure
 ├── .streamlit/

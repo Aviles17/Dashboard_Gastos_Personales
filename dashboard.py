@@ -61,6 +61,10 @@ GOLD_LOCAL = os.environ.get("GOLD_LOCAL_PATH")   # si está, lee de disco (modo 
 # Inversiones: Blob Storage APARTE del de gastos (misma convención de env vars).
 INVESTMENTS_CONTAINER = "datalake"
 INVESTMENTS_PATH = "Dashboard_Finanzas_Personales"
+# Historial de transacciones: export de la hoja "Historial de Transacciones"
+# del libro Portafolio_Activo.ods. Es la FUENTE DE VERDAD de la renta variable
+# (ver investments_data.py); Portafolio_Activo.csv es solo la foto del presente.
+INVESTMENTS_TX_FILE = "Transacciones.csv"
 INV_CONN_STR = os.environ.get("AZURE_INVESTMENTS_CONNECTION_STRING") or _secret("AZURE_INVESTMENTS_CONNECTION_STRING")
 INVESTMENTS_LOCAL = os.environ.get("INVESTMENTS_LOCAL_PATH")   # modo prueba local
 TWELVE_DATA_API_KEY = os.environ.get("TWELVE_DATA_API_KEY") or _secret("TWELVE_DATA_API_KEY")
@@ -299,10 +303,17 @@ def freshness_badge(source, fetched_at, stale_after_min=15):
 # DATOS DE INVERSIONES  (CSV en Blob/local + precios en vivo de Twelve Data)
 # ------------------------------------------------------------------------------
 def _load_investment_sources():
+    """Devuelve (snapshot de renta variable, renta fija, ledger de
+    transacciones). El ledger es opcional: si falta, la app sigue funcionando
+    en modo degradado sobre el snapshot (ver load_investment_positions)."""
     if INVESTMENTS_LOCAL:
         base = INVESTMENTS_LOCAL.rstrip("/")
         var_raw = pd.read_csv(f"{base}/Portafolio_Activo.csv")
         fija_raw = pd.read_csv(f"{base}/Portafolio_Fijo.csv")
+        try:
+            tx_raw = pd.read_csv(f"{base}/{INVESTMENTS_TX_FILE}")
+        except FileNotFoundError:
+            tx_raw = None
     else:
         con = duckdb.connect()
         con.execute("INSTALL azure; LOAD azure;")
@@ -317,20 +328,44 @@ def _load_investment_sources():
         b = f"azure://{INVESTMENTS_CONTAINER}/{INVESTMENTS_PATH}"
         var_raw = con.execute(f"SELECT * FROM read_csv_auto('{b}/Portafolio_Activo.csv')").df()
         fija_raw = con.execute(f"SELECT * FROM read_csv_auto('{b}/Portafolio_Fijo.csv')").df()
-    return var_raw, fija_raw
+        try:
+            tx_raw = con.execute(f"SELECT * FROM read_csv_auto('{b}/{INVESTMENTS_TX_FILE}')").df()
+        except Exception as e:
+            # Un ledger ausente no debe tumbar la pestaña: se avisa en la UI.
+            logging.getLogger(__name__).warning(
+                "Ledger %s no disponible en el Blob (%s): se usa el snapshot",
+                INVESTMENTS_TX_FILE, e)
+            tx_raw = None
+    return var_raw, fija_raw, tx_raw
 
 
 @st.cache_data(ttl=600, show_spinner="Cargando posiciones de inversión…")
 def load_investment_positions():
-    var_raw, fija_raw = _load_investment_sources()
+    """Arma el estado de inversiones. La renta variable se deriva del LEDGER de
+    transacciones cuando está disponible (cantidad y costo base reales ciclo a
+    ciclo, incluso con DCA y ventas parciales); el snapshot
+    `Portafolio_Activo.csv` aporta metadatos y sirve de control de
+    reconciliación. Sin ledger se cae al snapshot, que no permite reconstruir
+    el histórico."""
+    var_raw, fija_raw, tx_raw = _load_investment_sources()
     fixed_df = investments_data.load_fixed_income(fija_raw)
-    var_pos_df = investments_data.load_variable_positions(var_raw)
+    snapshot_df = investments_data.load_variable_positions(var_raw)
+
+    if tx_raw is not None and not tx_raw.empty:
+        tx_df = investments_data.load_transactions(tx_raw)
+        var_pos_df = investments_data.derive_positions_from_ledger(tx_df, snapshot_df)
+        reconc_df = investments_data.reconcile_positions(var_pos_df, snapshot_df)
+    else:
+        tx_df = None
+        var_pos_df = snapshot_df
+        reconc_df = pd.DataFrame([], columns=["ticker", "campo", "ledger", "snapshot", "diferencia"])
+
     tickers = var_pos_df["ticker"].tolist()
     historical_df = investments_data.fetch_historical_monthly_series(tickers, TWELVE_DATA_API_KEY)
     # timestamp del fetch real (no de cuándo se renderiza la página), para el
     # indicador de frescura de datos — None si no vinieron de Twelve Data.
     precios_fetched_at = datetime.now().astimezone() if not historical_df.empty else None
-    return fixed_df, var_pos_df, historical_df, precios_fetched_at
+    return fixed_df, var_pos_df, tx_df, snapshot_df, reconc_df, historical_df, precios_fetched_at
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -368,18 +403,35 @@ def load_live_fx_rate():
 
 @st.cache_data(ttl=600, show_spinner="Generando datos de inversión…")
 def load_investment_data(ciclos_all):
-    fixed_df, var_pos_df, historical_df, precios_fetched_at = load_investment_positions()
+    (fixed_df, var_pos_df, tx_df, snapshot_df, reconc_df,
+     historical_df, precios_fetched_at) = load_investment_positions()
     fx_rate, fx_source, fx_fetched_at = load_live_fx_rate()
 
+    # Los ciclos de inversión pueden adelantarse a los de gastos (una compra de
+    # este mes antes de que haya movimientos cargados en Gold): se unen para no
+    # perder transacciones recientes del histórico.
+    ciclos_inv = sorted(set(ciclos_all) | (set(tx_df["ciclo"]) if tx_df is not None else set()))
+
+    if tx_df is not None:
+        timeline_df = investments_data.build_position_timeline(tx_df, ciclos_inv)
+        cash_df = investments_data.build_cash_timeline(tx_df, ciclos_inv)
+    else:
+        timeline_df = investments_data.build_snapshot_timeline(var_pos_df, ciclos_inv)
+        cash_df = None
+
+    fallback_prices = dict(zip(var_pos_df["ticker"], var_pos_df["precio_actual_csv"]))
     var_price_df = investments_data.build_variable_price_series(
-        var_pos_df, ciclos_all, historical_df, {})
-    fx_by_cycle = investments_data.build_fx_series(ciclos_all, fx_rate)
+        timeline_df, ciclos_inv, historical_df, {}, fallback_prices)
+    fx_by_cycle = investments_data.build_fx_series(ciclos_inv, fx_rate)
     cycle_df = investments_data.build_investment_cycle_summary(
-        fixed_df, var_pos_df, var_price_df, ciclos_all, fx_by_cycle)
+        fixed_df, timeline_df, var_price_df, ciclos_inv, fx_by_cycle, cash_df)
     precios_en_vivo = not historical_df.empty
     meta = {
         "fx_rate": fx_rate, "fx_source": fx_source, "fx_fetched_at": fx_fetched_at,
         "precios_en_vivo": precios_en_vivo, "precios_fetched_at": precios_fetched_at,
+        "ledger_disponible": tx_df is not None,
+        "reconciliacion": reconc_df,
+        "n_transacciones": 0 if tx_df is None else len(tx_df),
     }
     return fixed_df, var_pos_df, var_price_df, cycle_df, meta
 
@@ -410,13 +462,18 @@ except Exception as e:
                                           "capital_invertido", "tea", "moneda",
                                           "fecha_apertura", "fecha_vencimiento"])
     inv_var_pos_df = pd.DataFrame(columns=["id_posicion", "ticker", "nombre", "cantidad",
-                                            "precio_compra", "precio_actual_csv", "moneda",
-                                            "fecha_compra"])
+                                            "precio_compra", "costo_base", "precio_actual_csv",
+                                            "moneda", "fecha_compra"])
     inv_var_price_df = pd.DataFrame(columns=["id_posicion", "ciclo", "precio"])
     inv_cycle_df = investments_data.build_investment_cycle_summary(
-        inv_fixed_df, inv_var_pos_df, inv_var_price_df, ciclos_all, {})
+        inv_fixed_df,
+        pd.DataFrame(columns=["id_posicion", "ciclo", "cantidad", "costo_base", "flujo_neto"]),
+        inv_var_price_df, ciclos_all, {}, None)
     inv_meta = {"fx_rate": None, "fx_source": None, "fx_fetched_at": None,
-                "precios_en_vivo": False, "precios_fetched_at": None}
+                "precios_en_vivo": False, "precios_fetched_at": None,
+                "ledger_disponible": False, "n_transacciones": 0,
+                "reconciliacion": pd.DataFrame(
+                    columns=["ticker", "campo", "ledger", "snapshot", "diferencia"])}
 
 inv_fx_rate = inv_meta["fx_rate"]
 inv_fx_source = inv_meta["fx_source"]
@@ -598,13 +655,37 @@ with tab_inversiones:
             "No se pudieron cargar los datos de inversión. Revisá "
             "`AZURE_INVESTMENTS_CONNECTION_STRING` (o `INVESTMENTS_LOCAL_PATH` en local) "
             f"y que los archivos `Portafolio_Activo.csv` / `Portafolio_Fijo.csv` existan.\n\n{inv_error}")
-    elif not TWELVE_DATA_API_KEY:
-        st.info("`TWELVE_DATA_API_KEY` no está configurada: los precios y la tasa "
-                "USD/COP se muestran con el último valor guardado en el CSV, no en vivo.")
+    else:
+        if not inv_meta["ledger_disponible"]:
+            st.warning(
+                f"Falta `{INVESTMENTS_TX_FILE}` (historial de transacciones) junto a los "
+                "otros CSV: la renta variable se está calculando sobre la foto de "
+                "`Portafolio_Activo.csv`, que asume que la cantidad de hoy se mantuvo "
+                "constante desde la primera compra. En posiciones armadas por DCA o con "
+                "ventas parciales, el histórico y el recaudo del mes quedan aproximados.")
+        if not TWELVE_DATA_API_KEY:
+            st.info("`TWELVE_DATA_API_KEY` no está configurada: los precios y la tasa "
+                    "USD/COP se muestran con el último valor guardado en el CSV, no en vivo.")
+
+        # El ledger y la foto se mantienen a mano y pueden desincronizarse (un
+        # DCA anotado en una y no en la otra). Si divergen, se avisa en vez de
+        # mostrar un número silenciosamente equivocado.
+        reconc = inv_meta["reconciliacion"]
+        if not reconc.empty:
+            st.warning(
+                f"`{INVESTMENTS_TX_FILE}` y `Portafolio_Activo.csv` no cuadran. Las cifras "
+                "de abajo salen del historial de transacciones (fuente de verdad); revisá "
+                "si a alguno de los dos archivos le falta un movimiento.")
+            st.dataframe(reconc, use_container_width=True, hide_index=True)
 
     kpis = investments_data.summarize_investment_kpis(inv_cycle_df)
+    rv = kpis["renta_variable"]
     capital_fija = inv_fixed_df["capital_invertido"].sum()
-    capital_variable_usd = (inv_var_pos_df["cantidad"] * inv_var_pos_df["precio_compra"]).sum()
+    # Capital de la renta variable = lo efectivamente aportado a la cuenta
+    # (aportes − retiros), no el costo de las posiciones: así el efectivo que
+    # todavía no se desplegó cuenta como capital invertido y la tasa de retorno
+    # no se infla dividiendo por un denominador incompleto.
+    capital_variable_usd = rv["aportes_netos"] or rv["costo_base"]
     capital_variable_cop = capital_variable_usd * inv_fx_rate if inv_fx_rate else 0.0
     capital_total = capital_fija + capital_variable_cop
     tasa_retorno = (kpis["combinado"]["retorno_total"] / capital_total * 100) if capital_total else 0
@@ -681,9 +762,12 @@ with tab_inversiones:
         st.markdown("<br>", unsafe_allow_html=True)
 
         detalle_fija = inv_fixed_df.copy()
+        # Mismos ciclos que el KPI de recaudo (inv_cycle_df), no solo los de
+        # gastos: si las inversiones van adelantadas, la tabla y el KPI cuadran.
+        ciclos_inv = inv_cycle_df["ciclo"].tolist()
         detalle_fija["recaudo_a_la_fecha"] = detalle_fija["id_producto"].map(
             lambda pid: investments_data.compute_fixed_income_cycle_returns(
-                inv_fixed_df[inv_fixed_df["id_producto"] == pid], ciclos_all
+                inv_fixed_df[inv_fixed_df["id_producto"] == pid], ciclos_inv
             )["interes_renta_fija"].sum()
         )
         detalle_fija["Capital"] = detalle_fija["capital_invertido"].map(sig_money)
@@ -707,7 +791,7 @@ with tab_inversiones:
             row["cantidad"] * precio_actual.get(row["id_posicion"], row["precio_compra"])
             for _, row in inv_var_pos_df.iterrows()
         )
-        valorizacion_pct = (kpis["renta_variable"]["retorno_total"] / capital_variable_usd * 100) if capital_variable_usd else 0
+        valorizacion_pct = (rv["retorno_total"] / capital_variable_usd * 100) if capital_variable_usd else 0
         _precios_ts = timestamp_label(inv_meta["precios_fetched_at"])
         fuente_precio = f"Twelve Data ({_precios_ts})" if inv_precios_en_vivo and _precios_ts else "último valor del CSV"
         precios_fresh = freshness_badge("Twelve Data" if inv_precios_en_vivo else None, inv_meta["precios_fetched_at"])
@@ -727,10 +811,12 @@ with tab_inversiones:
                         f'<div class="sub">{len(inv_var_pos_df)} posición(es) · {fuente_precio} · {precios_fresh}</div></div>',
                         unsafe_allow_html=True)
         with v2:
-            cls = "pos" if kpis["renta_variable"]["retorno_total"] >= 0 else "neg"
+            cls = "pos" if rv["retorno_total"] >= 0 else "neg"
+            sub_recaudo = ("mercado + realizado + dividendos" if inv_meta["ledger_disponible"]
+                           else "solo P&amp;L de mercado (sin ledger)")
             st.markdown(f'<div class="kpi"><div class="lbl">Recaudo (USD)</div>'
-                        f'<div class="val {cls}">{sig_money(kpis["renta_variable"]["retorno_total"])}</div>'
-                        f'<div class="sub">a la fecha</div></div>', unsafe_allow_html=True)
+                        f'<div class="val {cls}">{sig_money(rv["retorno_total"])}</div>'
+                        f'<div class="sub">{sub_recaudo}</div></div>', unsafe_allow_html=True)
         with v3:
             cls = "pos" if recaudo_mes >= 0 else "neg"
             st.markdown(f'<div class="kpi"><div class="lbl">Recaudo del mes (USD)</div>'
@@ -753,9 +839,10 @@ with tab_inversiones:
                             f'<div class="sub">{verbo} frente al mes pasado</div></div>', unsafe_allow_html=True)
         with v5:
             cls = "pos" if valorizacion_pct >= 0 else "neg"
+            base_txt = "sobre capital aportado" if inv_meta["ledger_disponible"] else "sobre costo base"
             st.markdown(f'<div class="kpi"><div class="lbl">Rendimiento</div>'
                         f'<div class="val {cls}">{sig_pct(valorizacion_pct)}</div>'
-                        f'<div class="sub">sobre costo base</div></div>', unsafe_allow_html=True)
+                        f'<div class="sub">{base_txt}</div></div>', unsafe_allow_html=True)
         with v6:
             if inv_fx_rate:
                 fx_sub = {
@@ -772,25 +859,52 @@ with tab_inversiones:
                             f'<div class="val" style="font-size:1.3rem">No disponible</div>'
                             f'<div class="sub">Twelve Data y respaldo fallaron · configurá USD_COP_FALLBACK_RATE</div></div>', unsafe_allow_html=True)
 
+        # Fila que solo existe con ledger: el efectivo en la cuenta, los
+        # dividendos cobrados y el capital realmente aportado son datos que la
+        # foto de Portafolio_Activo.csv no contiene.
+        if inv_meta["ledger_disponible"]:
+            st.markdown("<div style='height:1rem'></div>", unsafe_allow_html=True)
+            v7, v8, v9 = st.columns(3, gap="medium")
+            with v7:
+                pct_caja = (rv["efectivo"] / (rv["valor_mercado"] + rv["efectivo"]) * 100
+                            if (rv["valor_mercado"] + rv["efectivo"]) else 0)
+                st.markdown(f'<div class="kpi"><div class="lbl">Efectivo sin desplegar</div>'
+                            f'<div class="val acc">{sig_money(rv["efectivo"])}</div>'
+                            f'<div class="sub">{sig_pct(pct_caja)} del portafolio en caja</div></div>',
+                            unsafe_allow_html=True)
+            with v8:
+                st.markdown(f'<div class="kpi"><div class="lbl">Capital aportado</div>'
+                            f'<div class="val">{sig_money(rv["aportes_netos"])}</div>'
+                            f'<div class="sub">aportes − retiros · {inv_meta["n_transacciones"]} movimientos</div></div>',
+                            unsafe_allow_html=True)
+            with v9:
+                st.markdown(f'<div class="kpi"><div class="lbl">Dividendos cobrados</div>'
+                            f'<div class="val pos">{sig_money(rv["dividendos_acum"])}</div>'
+                            f'<div class="sub">netos de retención, a la fecha</div></div>',
+                            unsafe_allow_html=True)
+
         st.markdown("<br>", unsafe_allow_html=True)
 
         detalle_var = inv_var_pos_df.copy()
         detalle_var["precio_actual"] = detalle_var["id_posicion"].map(
             lambda pid: precio_actual.get(pid, None))
         detalle_var["valor_mercado"] = detalle_var["cantidad"] * detalle_var["precio_actual"]
-        detalle_var["costo_base"] = detalle_var["cantidad"] * detalle_var["precio_compra"]
         detalle_var["pnl"] = detalle_var["valor_mercado"] - detalle_var["costo_base"]
         detalle_var["pnl_pct"] = detalle_var["pnl"] / detalle_var["costo_base"] * 100
 
-        detalle_var["Precio compra (USD)"] = detalle_var["precio_compra"].map(sig_money)
+        # "Costo prom." y no "Precio compra": en una posición construida por DCA
+        # no hay un precio de compra único, sino el promedio ponderado de todas
+        # las entradas (con comisión incluida), que es el break-even real.
+        detalle_var["Costo prom. (USD)"] = detalle_var["precio_compra"].map(sig_money)
         detalle_var["Precio actual (USD)"] = detalle_var["precio_actual"].map(sig_money)
+        detalle_var["Costo base (USD)"] = detalle_var["costo_base"].map(sig_money)
         detalle_var["Valor de mercado (USD)"] = detalle_var["valor_mercado"].map(sig_money)
         detalle_var["P&L (USD)"] = detalle_var["pnl"].map(sig_money)
         detalle_var["P&L %"] = detalle_var["pnl_pct"].map(sig_pct)
         detalle_var = detalle_var.rename(columns={"ticker": "Ticker", "nombre": "Nombre", "cantidad": "Cantidad"})
         st.dataframe(
-            detalle_var[["Ticker", "Nombre", "Cantidad", "Precio compra (USD)", "Precio actual (USD)",
-                        "Valor de mercado (USD)", "P&L (USD)", "P&L %"]],
+            detalle_var[["Ticker", "Nombre", "Cantidad", "Costo prom. (USD)", "Precio actual (USD)",
+                        "Costo base (USD)", "Valor de mercado (USD)", "P&L (USD)", "P&L %"]],
             use_container_width=True, hide_index=True)
 
     st.markdown("<div style='height:1.5rem'></div>", unsafe_allow_html=True)

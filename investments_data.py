@@ -7,12 +7,25 @@ en un Blob Storage de Azure separado del que usa el dashboard de gastos (o
 localmente vía INVESTMENTS_LOCAL_PATH para pruebas), y trae precios en vivo +
 tasa USD/COP desde Twelve Data.
 
+FUENTE DE VERDAD DE LA RENTA VARIABLE: el historial de transacciones
+(`Transacciones.csv`, export de la hoja "Historial de Transacciones" del libro
+Portafolio_Activo.ods). `Portafolio_Activo.csv` es una FOTO del estado actual:
+colapsa en una fila una posición que pudo construirse en varias compras a
+precios distintos (DCA), y por eso no alcanza para reconstruir el pasado. Del
+ledger se derivan, ciclo por ciclo, la cantidad de acciones y el costo base
+reales; el snapshot queda para metadatos (nombre) y como control de
+reconciliación (ver reconcile_positions).
+
 Esquemas internos (agnósticos de la fuente, para que cambiar de dónde vienen
 los datos no obligue a tocar el resto del código):
   - fixed_df:    id_producto, tipo_producto, entidad, capital_invertido, tea,
                  moneda, fecha_apertura, fecha_vencimiento
+  - tx_df:       fecha, ciclo, ticker, tipo, componente, cantidad, precio,
+                 comision, monto, flujo_efectivo
+  - timeline_df: id_posicion, ciclo, cantidad, costo_base, flujo_neto
+  - cash_df:     ciclo, efectivo, aportes_netos, dividendos
   - var_pos_df:  id_posicion, ticker, nombre, cantidad, precio_compra,
-                 precio_actual_csv, moneda, fecha_compra
+                 costo_base, precio_actual_csv, moneda, fecha_compra
   - price_df:    id_posicion, ciclo, precio
 
 No depende de Streamlit (funciones puras de pandas + requests), para poder
@@ -73,20 +86,306 @@ def load_fixed_income(df_raw: pd.DataFrame) -> pd.DataFrame:
 
 
 def load_variable_positions(df_raw: pd.DataFrame) -> pd.DataFrame:
-    """Normaliza el CSV real de renta variable (Portafolio_Activo.csv) al
-    esquema interno. Solo toma las columnas necesarias para el seguimiento
-    de capital; el resto (tesis, stop-loss, notas, etc.) no se usa por ahora.
+    """Normaliza la FOTO de renta variable (Portafolio_Activo.csv) al esquema
+    interno. Es el modo degradado: se usa tal cual solo si no hay ledger de
+    transacciones disponible, y en ese caso el histórico es aproximado (asume
+    que la cantidad actual se mantuvo constante desde la primera compra).
+
+    `Costo Total (USD)` se lee en vez de recalcular precio × cantidad porque es
+    el cost basis del bróker (comisión incluida) y no arrastra el redondeo a 2
+    decimales de `Precio Entrada (USD)`. Si la columna no está, se cae a
+    precio × cantidad.
     """
+    cantidad = pd.to_numeric(df_raw["Cantidad"])
+    precio_entrada = pd.to_numeric(df_raw["Precio Entrada (USD)"])
+    if "Costo Total (USD)" in df_raw.columns:
+        costo_base = pd.to_numeric(df_raw["Costo Total (USD)"])
+    else:
+        logger.warning("Snapshot: falta la columna 'Costo Total (USD)', "
+                       "se usa precio de entrada × cantidad como costo base")
+        costo_base = cantidad * precio_entrada
+
     return pd.DataFrame({
         "id_posicion": df_raw["Ticker"].astype(str),
         "ticker": df_raw["Ticker"].astype(str),
         "nombre": df_raw["Nombre"].astype(str),
-        "cantidad": pd.to_numeric(df_raw["Cantidad"]),
-        "precio_compra": pd.to_numeric(df_raw["Precio Entrada (USD)"]),
+        "cantidad": cantidad,
+        # costo promedio con comisión incluida: el break-even real
+        "precio_compra": costo_base / cantidad,
+        "costo_base": costo_base,
         "precio_actual_csv": pd.to_numeric(df_raw["Precio Actual (USD)"]),
         "moneda": "USD",
         "fecha_compra": pd.to_datetime(df_raw["Fecha Entrada"]),
     })
+
+
+# ------------------------------------------------------------------------------
+# LEDGER DE TRANSACCIONES (fuente de verdad de la renta variable)
+# ------------------------------------------------------------------------------
+TX_COMPRA = "Compra"
+TX_VENTA = "Venta"
+TX_APORTE = "Aporte"
+TX_RETIRO = "Retiro"
+TX_DIVIDENDO = "Dividendo"
+
+# El CSV guarda SIEMPRE la magnitud en "Monto Total (USD)" y deja el signo
+# implícito en "Tipo" (convención del diccionario de datos del libro
+# Portafolio_Activo.ods). Acá se vuelve explícito.
+_SIGNO_EFECTIVO = {
+    TX_APORTE: +1,
+    TX_DIVIDENDO: +1,
+    TX_VENTA: +1,
+    TX_COMPRA: -1,
+    TX_RETIRO: -1,
+}
+
+
+def load_transactions(df_raw: pd.DataFrame) -> pd.DataFrame:
+    """Normaliza el historial de transacciones (Transacciones.csv) al esquema
+    interno.
+
+    Columnas esperadas: Fecha, Ticker, Tipo, Componente, Cantidad,
+    Precio (USD), Comision (USD), Monto Total (USD), Regla Disparada,
+    Saldo Efectivo Resultante (USD), Tesis Vinculada, Notas.
+
+    `Ticker` viene vacío en los movimientos que solo mueven efectivo (aportes y
+    retiros). El orden del archivo se preserva dentro de un mismo día (sort
+    estable), porque en una fecha puede haber una venta que financia una compra
+    y el orden importa para la cadena de efectivo.
+    """
+    faltantes = [c for c in ("Fecha", "Ticker", "Tipo", "Monto Total (USD)")
+                 if c not in df_raw.columns]
+    if faltantes:
+        raise ValueError(f"Transacciones.csv: faltan columnas obligatorias {faltantes}")
+
+    df = pd.DataFrame({
+        "fecha": pd.to_datetime(df_raw["Fecha"]),
+        "ticker": df_raw["Ticker"].fillna("").astype(str).str.strip(),
+        "tipo": df_raw["Tipo"].astype(str).str.strip(),
+        "componente": df_raw.get("Componente", pd.Series("", index=df_raw.index)).fillna("").astype(str).str.strip(),
+        "cantidad": pd.to_numeric(df_raw.get("Cantidad"), errors="coerce").fillna(0.0),
+        "precio": pd.to_numeric(df_raw.get("Precio (USD)"), errors="coerce"),
+        "comision": pd.to_numeric(df_raw.get("Comision (USD)"), errors="coerce").fillna(0.0),
+        "monto": pd.to_numeric(df_raw["Monto Total (USD)"], errors="coerce").fillna(0.0).abs(),
+    })
+    df["ciclo"] = df["fecha"].dt.strftime("%Y-%m")
+    df["flujo_efectivo"] = df["tipo"].map(_SIGNO_EFECTIVO).fillna(0).astype(float) * df["monto"]
+
+    desconocidos = sorted(set(df["tipo"]) - set(_SIGNO_EFECTIVO))
+    if desconocidos:
+        logger.warning("Ledger: tipos de transacción no reconocidos, se ignoran "
+                       "para el efectivo y la cantidad: %s", desconocidos)
+
+    return df.sort_values("fecha", kind="stable").reset_index(drop=True)
+
+
+def build_position_timeline(tx_df: pd.DataFrame, ciclos: list[str]) -> pd.DataFrame:
+    """Cantidad de acciones y costo base de cada posición al CIERRE de cada
+    ciclo, más el capital que entró o salió de esa posición DURANTE el ciclo.
+
+    Es la pieza que arregla el DCA: una posición construida en varias compras
+    ya no se proyecta hacia atrás con la cantidad de hoy, sino que crece ciclo
+    a ciclo como ocurrió en realidad.
+
+    Costo promedio ponderado (el método que reporta IBKR): una venta retira
+    costo base en proporción a las acciones vendidas y el resto del costo queda
+    en las acciones que siguen vivas.
+
+    `flujo_neto` es el efectivo neto que la posición absorbió en el ciclo
+    (compras − ventas); compute_variable_cycle_returns lo resta para no contar
+    capital nuevo como ganancia.
+    """
+    ciclos_sorted = sorted(ciclos)
+    columnas = ["id_posicion", "ciclo", "cantidad", "costo_base", "flujo_neto"]
+    if not ciclos_sorted:
+        return pd.DataFrame([], columns=columnas)
+
+    operaciones = [t for t in tx_df.sort_values("fecha", kind="stable").itertuples()
+                   if t.ticker and t.tipo in (TX_COMPRA, TX_VENTA)]
+
+    rows = []
+    estado: dict[str, dict[str, float]] = {}
+    idx = 0
+    for ciclo in ciclos_sorted:
+        flujo_ciclo: dict[str, float] = {}
+        # "<=" y no "==" para que una transacción anterior al primer ciclo de la
+        # lista igual se aplique (si no, la posición aparecería de la nada).
+        # Los ciclos son 'YYYY-MM', así que el orden lexicográfico es el
+        # cronológico.
+        while idx < len(operaciones) and operaciones[idx].ciclo <= ciclo:
+            tx = operaciones[idx]
+            idx += 1
+            pos = estado.setdefault(tx.ticker, {"cantidad": 0.0, "costo_base": 0.0})
+            if tx.tipo == TX_COMPRA:
+                pos["cantidad"] += tx.cantidad
+                pos["costo_base"] += tx.monto
+                flujo_ciclo[tx.ticker] = flujo_ciclo.get(tx.ticker, 0.0) + tx.monto
+            else:  # TX_VENTA
+                if tx.cantidad > pos["cantidad"] + 1e-9:
+                    logger.warning("Ledger: venta de %s acc de %s el %s supera las "
+                                   "%s acc en cartera; se vende lo disponible",
+                                   tx.cantidad, tx.ticker, tx.fecha.date(), pos["cantidad"])
+                vendidas = min(tx.cantidad, pos["cantidad"])
+                costo_unitario = pos["costo_base"] / pos["cantidad"] if pos["cantidad"] else 0.0
+                pos["cantidad"] -= vendidas
+                pos["costo_base"] -= costo_unitario * vendidas
+                flujo_ciclo[tx.ticker] = flujo_ciclo.get(tx.ticker, 0.0) - tx.monto
+
+        for ticker, pos in estado.items():
+            rows.append({"id_posicion": ticker, "ciclo": ciclo,
+                         "cantidad": pos["cantidad"], "costo_base": pos["costo_base"],
+                         "flujo_neto": flujo_ciclo.get(ticker, 0.0)})
+
+    if idx < len(operaciones):
+        pendientes = sorted({operaciones[i].ciclo for i in range(idx, len(operaciones))})
+        logger.warning("Ledger: hay transacciones en ciclos posteriores al último "
+                       "ciclo conocido (%s); no se reflejan en el histórico", pendientes)
+
+    return pd.DataFrame(rows, columns=columnas)
+
+
+def build_snapshot_timeline(var_pos_df: pd.DataFrame, ciclos: list[str]) -> pd.DataFrame:
+    """Timeline APROXIMADO a partir de la foto, para cuando no hay ledger.
+
+    Asume que la cantidad de hoy se mantuvo constante desde la primera compra,
+    que es justamente lo que el ledger viene a corregir: una posición armada
+    por DCA aparecerá más grande de lo que fue en los ciclos viejos. Se
+    mantiene solo como modo degradado para que la pestaña no quede vacía si
+    falta Transacciones.csv.
+    """
+    columnas = ["id_posicion", "ciclo", "cantidad", "costo_base", "flujo_neto"]
+    rows = []
+    for _, pos in var_pos_df.iterrows():
+        # El ciclo de la compra cuenta: se compara contra el FIN del ciclo, no
+        # contra su inicio, para que una compra a mitad de mes no se pierda.
+        activos = [c for c in sorted(ciclos)
+                   if pd.Timestamp(c) + pd.DateOffset(months=1) > pos["fecha_compra"]]
+        for i, ciclo in enumerate(activos):
+            rows.append({"id_posicion": pos["id_posicion"], "ciclo": ciclo,
+                         "cantidad": pos["cantidad"], "costo_base": pos["costo_base"],
+                         # todo el capital entra en el primer ciclo activo
+                         "flujo_neto": pos["costo_base"] if i == 0 else 0.0})
+    return pd.DataFrame(rows, columns=columnas)
+
+
+def build_cash_timeline(tx_df: pd.DataFrame, ciclos: list[str]) -> pd.DataFrame:
+    """Efectivo sin desplegar y aportes netos acumulados al cierre de cada
+    ciclo, más los dividendos cobrados DURANTE el ciclo.
+
+    El efectivo importa porque un aporte que todavía no se desplegó no es
+    ganancia ni pérdida: sin esta serie, el portafolio parece más chico de lo
+    que es (o el retorno más grande, si se divide por un capital incompleto).
+    """
+    ciclos_sorted = sorted(ciclos)
+    columnas = ["ciclo", "efectivo", "aportes_netos", "dividendos"]
+    if not ciclos_sorted:
+        return pd.DataFrame([], columns=columnas)
+
+    operaciones = list(tx_df.sort_values("fecha", kind="stable").itertuples())
+    rows = []
+    efectivo = 0.0
+    aportes_netos = 0.0
+    idx = 0
+    for ciclo in ciclos_sorted:
+        dividendos = 0.0
+        while idx < len(operaciones) and operaciones[idx].ciclo <= ciclo:
+            tx = operaciones[idx]
+            idx += 1
+            efectivo += tx.flujo_efectivo
+            if tx.tipo == TX_APORTE:
+                aportes_netos += tx.monto
+            elif tx.tipo == TX_RETIRO:
+                aportes_netos -= tx.monto
+            elif tx.tipo == TX_DIVIDENDO:
+                dividendos += tx.monto
+        rows.append({"ciclo": ciclo, "efectivo": efectivo,
+                     "aportes_netos": aportes_netos, "dividendos": dividendos})
+
+    return pd.DataFrame(rows, columns=columnas)
+
+
+def derive_positions_from_ledger(tx_df: pd.DataFrame, snapshot_df: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Posiciones vivas reconstruidas desde el ledger, en el esquema interno de
+    renta variable. `precio_compra` es el costo promedio ponderado CON comisión
+    (el break-even real), no el precio de una sola entrada.
+
+    Del snapshot se toman solo los metadatos que el ledger no trae: el nombre
+    del activo y el último precio conocido (respaldo cuando Twelve Data falla).
+    Las posiciones liquidadas por completo se excluyen.
+    """
+    columnas = ["id_posicion", "ticker", "nombre", "cantidad", "precio_compra",
+                "costo_base", "precio_actual_csv", "moneda", "fecha_compra"]
+
+    operaciones = tx_df[(tx_df["ticker"] != "") & (tx_df["tipo"].isin([TX_COMPRA, TX_VENTA]))]
+    if operaciones.empty:
+        return pd.DataFrame([], columns=columnas)
+
+    tickers = list(dict.fromkeys(operaciones["ticker"]))
+    # Un solo ciclo final: el estado acumulado de TODAS las transacciones.
+    ciclo_final = operaciones["ciclo"].max()
+    final = build_position_timeline(operaciones, [ciclo_final]).set_index("id_posicion")
+
+    meta = snapshot_df.set_index("ticker") if snapshot_df is not None and not snapshot_df.empty else None
+    rows = []
+    for ticker in tickers:
+        cantidad = float(final.loc[ticker, "cantidad"])
+        if cantidad <= 1e-9:
+            continue
+        costo_base = float(final.loc[ticker, "costo_base"])
+        nombre = ticker
+        precio_csv = costo_base / cantidad
+        if meta is not None and ticker in meta.index:
+            nombre = str(meta.loc[ticker, "nombre"])
+            precio_csv = float(meta.loc[ticker, "precio_actual_csv"])
+        rows.append({
+            "id_posicion": ticker,
+            "ticker": ticker,
+            "nombre": nombre,
+            "cantidad": cantidad,
+            "precio_compra": costo_base / cantidad,
+            "costo_base": costo_base,
+            "precio_actual_csv": precio_csv,
+            "moneda": "USD",
+            "fecha_compra": operaciones[operaciones["ticker"] == ticker]["fecha"].min(),
+        })
+    return pd.DataFrame(rows, columns=columnas)
+
+
+def reconcile_positions(ledger_pos_df: pd.DataFrame, snapshot_df: pd.DataFrame,
+                         tol_cantidad: float = 1e-4, tol_costo: float = 0.02) -> pd.DataFrame:
+    """Compara las posiciones derivadas del ledger contra la foto de
+    Portafolio_Activo.csv y devuelve solo las divergencias.
+
+    Existe porque las dos fuentes se mantienen a mano y pueden desincronizarse
+    (justamente el problema que motivó este modelo: un DCA registrado en la
+    foto pero no en el historial, o al revés). Devuelve columnas: ticker,
+    campo, ledger, snapshot, diferencia.
+    """
+    columnas = ["ticker", "campo", "ledger", "snapshot", "diferencia"]
+    if ledger_pos_df.empty or snapshot_df.empty:
+        return pd.DataFrame([], columns=columnas)
+
+    izq = ledger_pos_df.set_index("ticker")
+    der = snapshot_df.set_index("ticker")
+    filas = []
+
+    for ticker in sorted(set(izq.index) | set(der.index)):
+        if ticker not in izq.index:
+            filas.append({"ticker": ticker, "campo": "posición",
+                          "ledger": "ausente", "snapshot": "presente", "diferencia": "—"})
+            continue
+        if ticker not in der.index:
+            filas.append({"ticker": ticker, "campo": "posición",
+                          "ledger": "presente", "snapshot": "ausente", "diferencia": "—"})
+            continue
+        for campo, tol in (("cantidad", tol_cantidad), ("costo_base", tol_costo)):
+            a, b = float(izq.loc[ticker, campo]), float(der.loc[ticker, campo])
+            if abs(a - b) > tol:
+                filas.append({"ticker": ticker, "campo": campo,
+                              "ledger": round(a, 4), "snapshot": round(b, 4),
+                              "diferencia": round(a - b, 4)})
+
+    return pd.DataFrame(filas, columns=columnas)
 
 
 # ------------------------------------------------------------------------------
@@ -228,35 +527,53 @@ def fetch_historical_monthly_series(symbols: list[str], api_key: str | None,
 # ------------------------------------------------------------------------------
 # SERIE DE PRECIOS POR CICLO (histórico + en vivo)
 # ------------------------------------------------------------------------------
-def _asof_price(historial: pd.DataFrame, ciclo_ts: pd.Timestamp) -> float | None:
-    """Cierre mensual disponible más cercano (sin pasarse) al final del ciclo."""
+def _asof_price(historial: pd.DataFrame, ciclo: str) -> float | None:
+    """Último cierre mensual que cae DENTRO del ciclo (o antes).
+
+    El corte es estricto contra el inicio del ciclo siguiente: con '<=' una
+    barra fechada el día 1 del mes siguiente entraría en este ciclo y le
+    pondría al ciclo el precio del mes que viene.
+    """
     if historial.empty:
         return None
-    candidatos = historial[historial["fecha"] <= ciclo_ts + pd.DateOffset(months=1)]
+    fin_ciclo = pd.Timestamp(ciclo) + pd.DateOffset(months=1)
+    candidatos = historial[historial["fecha"] < fin_ciclo]
     if candidatos.empty:
         return None
     return float(candidatos.iloc[-1]["precio"])
 
 
-def build_variable_price_series(variable_pos_df: pd.DataFrame, ciclos: list[str],
+def build_variable_price_series(timeline_df: pd.DataFrame, ciclos: list[str],
                                  historical_df: pd.DataFrame,
-                                 live_prices: dict[str, float]) -> pd.DataFrame:
-    """Arma la serie de precio por ciclo para cada posición: usa el cierre
-    mensual histórico más cercano de Twelve Data cuando está disponible, si no
-    cae al precio del CSV; el último ciclo se sobreescribe con el precio en
-    vivo cuando hay uno."""
+                                 live_prices: dict[str, float],
+                                 fallback_prices: dict[str, float] | None = None) -> pd.DataFrame:
+    """Arma la serie de precio por ciclo para cada posición del ledger: usa el
+    cierre mensual histórico de Twelve Data que corresponde al ciclo cuando
+    está disponible, si no cae al último precio conocido del CSV; el último
+    ciclo se sobreescribe con el precio en vivo cuando hay uno.
+
+    Los ciclos activos salen del timeline (no de la fecha de la primera
+    compra), así que una posición comprada a mitad de mes ya cuenta en el ciclo
+    en que se compró.
+    """
     ciclos_sorted = sorted(ciclos)
+    fallback_prices = fallback_prices or {}
     rows = []
-    for _, pos in variable_pos_df.iterrows():
-        historial = historical_df[historical_df["simbolo"] == pos["ticker"]].sort_values("fecha")
-        activos = [c for c in ciclos_sorted if pd.Timestamp(c) >= pos["fecha_compra"]]
+    if timeline_df.empty:
+        return pd.DataFrame(rows, columns=["id_posicion", "ciclo", "precio"])
+
+    for pos_id, tl in timeline_df.groupby("id_posicion"):
+        historial = historical_df[historical_df["simbolo"] == pos_id].sort_values("fecha")
+        activos = [c for c in ciclos_sorted if c in set(tl["ciclo"])]
         for ciclo in activos:
-            precio = _asof_price(historial, pd.Timestamp(ciclo))
+            precio = _asof_price(historial, ciclo)
             if precio is None:
-                precio = float(pos.get("precio_actual_csv", pos["precio_compra"]))
-            rows.append({"id_posicion": pos["id_posicion"], "ciclo": ciclo, "precio": precio})
-        if activos and pos["ticker"] in live_prices:
-            rows[-1]["precio"] = live_prices[pos["ticker"]]
+                precio = fallback_prices.get(pos_id)
+            if precio is None:
+                continue
+            rows.append({"id_posicion": pos_id, "ciclo": ciclo, "precio": precio})
+        if rows and activos and pos_id in live_prices and rows[-1]["id_posicion"] == pos_id:
+            rows[-1]["precio"] = live_prices[pos_id]
 
     return pd.DataFrame(rows, columns=["id_posicion", "ciclo", "precio"])
 
@@ -314,42 +631,91 @@ def compute_fixed_income_cycle_returns(fixed_df: pd.DataFrame, ciclos: list[str]
     return out
 
 
-def compute_variable_cycle_returns(variable_pos_df: pd.DataFrame, price_df: pd.DataFrame, ciclos: list[str]) -> pd.DataFrame:
+def compute_variable_cycle_returns(timeline_df: pd.DataFrame, price_df: pd.DataFrame,
+                                    ciclos: list[str],
+                                    cash_df: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Valorización de mercado por ciclo, AJUSTADA POR FLUJOS DE CAPITAL.
+
+    Para cada posición y ciclo:
+
+        valorización = V_fin − V_inicio − flujo_neto
+
+    con V = cantidad(ciclo) × precio(ciclo). Restar el flujo neto es lo que
+    hace honesto el número: sin eso, el mes en que entra una compra nueva
+    registraría todo el capital aportado como si fuera ganancia. Y en una
+    venta, reincorporar el efectivo recibido deja la pérdida/ganancia
+    realizada dentro del ciclo en que efectivamente ocurrió.
+
+    Los dividendos se suman aparte: son ingreso en efectivo que nunca aparece
+    en el valor de mercado de la posición.
+    """
     ciclos_sorted = sorted(ciclos)
     out = pd.DataFrame({"ciclo": ciclos_sorted})
     out["valorizacion_renta_variable"] = 0.0
     out["valor_fin_ciclo_variable"] = 0.0
+    out["dividendos_renta_variable"] = 0.0
+    out["costo_base_variable"] = 0.0
 
-    for _, pos in variable_pos_df.iterrows():
-        precios_pos = price_df[price_df["id_posicion"] == pos["id_posicion"]].set_index("ciclo")["precio"]
-        valor_anterior = None
-        for ciclo in ciclos_sorted:
-            if ciclo not in precios_pos.index:
-                continue
-            valor_fin = pos["cantidad"] * precios_pos.loc[ciclo]
-            if valor_anterior is None:
-                valorizacion = valor_fin - pos["cantidad"] * pos["precio_compra"]
-            else:
-                valorizacion = valor_fin - valor_anterior
-            out.loc[out["ciclo"] == ciclo, "valorizacion_renta_variable"] += valorizacion
-            out.loc[out["ciclo"] == ciclo, "valor_fin_ciclo_variable"] += valor_fin
-            valor_anterior = valor_fin
+    precios = (price_df.set_index(["id_posicion", "ciclo"])["precio"]
+               if not price_df.empty else pd.Series(dtype=float))
+
+    if not timeline_df.empty:
+        for pos_id, tl in timeline_df.groupby("id_posicion"):
+            tl = tl.set_index("ciclo")
+            valor_anterior = 0.0
+            for ciclo in ciclos_sorted:
+                if ciclo not in tl.index:
+                    continue
+                fila = tl.loc[ciclo]
+                flujo_neto = float(fila["flujo_neto"])
+                precio = precios.get((pos_id, ciclo))
+                if precio is None or pd.isna(precio):
+                    # Sin precio para el ciclo no se inventa valorización: se
+                    # arrastra el valor anterior más el capital que entró.
+                    valor_fin = valor_anterior + flujo_neto
+                else:
+                    valor_fin = float(fila["cantidad"]) * float(precio)
+
+                mask = out["ciclo"] == ciclo
+                out.loc[mask, "valorizacion_renta_variable"] += valor_fin - valor_anterior - flujo_neto
+                out.loc[mask, "valor_fin_ciclo_variable"] += valor_fin
+                out.loc[mask, "costo_base_variable"] += float(fila["costo_base"])
+                valor_anterior = valor_fin
+
+    if cash_df is not None and not cash_df.empty:
+        div = cash_df.set_index("ciclo")["dividendos"]
+        out["dividendos_renta_variable"] = out["ciclo"].map(div).fillna(0.0)
+        out["valorizacion_renta_variable"] += out["dividendos_renta_variable"]
 
     return out
 
 
-def build_investment_cycle_summary(fixed_df: pd.DataFrame, variable_pos_df: pd.DataFrame,
+def build_investment_cycle_summary(fixed_df: pd.DataFrame, timeline_df: pd.DataFrame,
                                     price_df: pd.DataFrame, ciclos: list[str],
-                                    fx_by_cycle: dict[str, float] | None = None) -> pd.DataFrame:
+                                    fx_by_cycle: dict[str, float] | None = None,
+                                    cash_df: pd.DataFrame | None = None) -> pd.DataFrame:
     """fx_by_cycle (USD->COP) es necesario para poder sumar el recaudo de
     renta variable (USD) con el de renta fija (COP) en las columnas
     combinadas. Si no está disponible, las columnas combinadas excluyen la
     renta variable en vez de sumar montos en monedas distintas por error."""
     fija = compute_fixed_income_cycle_returns(fixed_df, ciclos)
-    variable = compute_variable_cycle_returns(variable_pos_df, price_df, ciclos)
+    variable = compute_variable_cycle_returns(timeline_df, price_df, ciclos, cash_df)
 
     cycle_df = fija.merge(variable, on="ciclo", how="outer").fillna(0.0)
     cycle_df = cycle_df.sort_values("ciclo").reset_index(drop=True)
+
+    # Efectivo sin desplegar y aportes netos (USD), para que el valor del
+    # portafolio y la tasa de retorno no ignoren la plata que está en la cuenta
+    # pero todavía no comprada.
+    if cash_df is not None and not cash_df.empty:
+        caja = cash_df.set_index("ciclo")
+        cycle_df["efectivo_variable"] = cycle_df["ciclo"].map(caja["efectivo"]).fillna(0.0)
+        cycle_df["aportes_netos_variable"] = cycle_df["ciclo"].map(caja["aportes_netos"]).fillna(0.0)
+    else:
+        cycle_df["efectivo_variable"] = 0.0
+        cycle_df["aportes_netos_variable"] = cycle_df["costo_base_variable"]
+
+    cycle_df["valor_total_variable"] = cycle_df["valor_fin_ciclo_variable"] + cycle_df["efectivo_variable"]
 
     fx_by_cycle = fx_by_cycle or {}
     cycle_df["fx_disponible"] = cycle_df["ciclo"].map(lambda c: c in fx_by_cycle)
@@ -373,12 +739,24 @@ def build_investment_cycle_summary(fixed_df: pd.DataFrame, variable_pos_df: pd.D
 def summarize_investment_kpis(cycle_df: pd.DataFrame) -> dict:
     if cycle_df.empty:
         zero = {"retorno_total": 0.0, "mom_delta": 0.0}
-        return {"combinado": zero, "renta_fija": zero, "renta_variable": zero, "fx_disponible": False}
+        return {"combinado": zero, "renta_fija": zero,
+                "renta_variable": {**zero, "efectivo": 0.0, "aportes_netos": 0.0,
+                                   "costo_base": 0.0, "valor_mercado": 0.0,
+                                   "dividendos_acum": 0.0},
+                "fx_disponible": False}
 
     last = cycle_df.iloc[-1]
     return {
         "combinado": {"retorno_total": last["retorno_acumulado_total"], "mom_delta": last["mom_total"]},
         "renta_fija": {"retorno_total": last["retorno_acumulado_fija"], "mom_delta": last["mom_fija"]},
-        "renta_variable": {"retorno_total": last["retorno_acumulado_variable"], "mom_delta": last["mom_variable"]},
+        "renta_variable": {
+            "retorno_total": last["retorno_acumulado_variable"],
+            "mom_delta": last["mom_variable"],
+            "efectivo": last.get("efectivo_variable", 0.0),
+            "aportes_netos": last.get("aportes_netos_variable", 0.0),
+            "costo_base": last.get("costo_base_variable", 0.0),
+            "valor_mercado": last.get("valor_fin_ciclo_variable", 0.0),
+            "dividendos_acum": cycle_df["dividendos_renta_variable"].sum(),
+        },
         "fx_disponible": bool(last["fx_disponible"]),
     }
