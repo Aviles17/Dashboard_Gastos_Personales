@@ -21,19 +21,25 @@ def _r(tea_pct):
     return (1 + tea_pct / 100) ** (1 / 12) - 1
 
 
-def _movs(*filas):
-    """Arma un Movimientos_Fijo.csv en memoria: (fecha, producto, tipo, monto, tea%)."""
-    return inv.load_fixed_movements(pd.DataFrame(
-        [{"Fecha": f, "Producto": p, "Tipo": t, "Monto (COP)": m, "TEA (%)": tea, "Notas": ""}
-         for f, p, t, m, tea in filas]))
+def _movs(*filas, avisos=None):
+    """Arma un Movimientos_Fijo.csv en memoria. Cada fila es (fecha, producto,
+    tipo, monto, tea%) o, para una Apertura con metadatos, (fecha, producto,
+    tipo, monto, tea%, instrumento, entidad, vencimiento)."""
+    registros = []
+    for fila in filas:
+        f, p, t, m, tea, *meta = fila
+        instrumento, entidad, venc = meta if meta else ("", "", None)
+        registros.append({"Fecha": f, "Producto": p, "Tipo": t, "Monto (COP)": m,
+                          "TEA (%)": tea, "Instrumento": instrumento, "Entidad": entidad,
+                          "Fecha Vencimiento": venc, "Notas": ""})
+    return inv.load_fixed_movements(pd.DataFrame(registros), avisos)
 
 
-def _foto(*filas):
-    """Arma un Portafolio_Fijo.csv en memoria: (producto, capital, tea%, apertura, vencimiento)."""
-    return inv.load_fixed_income(pd.DataFrame(
-        [{"Producto": p, "Tipo": "CDT", "Entidad": "Banco", "Capital Invertido (COP)": c,
-          "TEA (%)": tea, "Moneda": "COP", "Fecha Apertura": a, "Fecha Vencimiento": v, "Notas": ""}
-         for p, c, tea, a, v in filas]))
+def _tx(filas, avisos=None):
+    """Arma un Transacciones.csv en memoria: (fecha, ticker, tipo, cantidad, monto[, nombre])."""
+    return inv.load_transactions(pd.DataFrame(
+        [{"Fecha": f, "Ticker": t, "Tipo": tipo, "Cantidad": c, "Monto Total (USD)": m,
+          "Nombre": rest[0] if rest else ""} for f, t, tipo, c, m, *rest in filas]), avisos)
 
 
 def _interes(timeline, producto="BOL-001"):
@@ -173,25 +179,27 @@ class TestEquivalencia(unittest.TestCase):
     """Criterio 4: con solo aperturas, mismo resultado que el cálculo anterior
     (la fórmula de antes, con los límites de ciclo nuevos)."""
 
-    FOTO = [("CDT-001", 15_627_149, 8.05, "2026-06-27", "2026-12-27"),
-            ("ALC-001", 10_000_000, 9.75, "2026-09-21", "2028-09-21"),
-            ("BOL-001", 10_000_000, 9.5, "2026-07-01", None)]
+    PRODUCTOS = [("CDT-001", 15_627_149, 8.05, "2026-06-27", "2026-12-27"),
+                 ("ALC-001", 10_000_000, 9.75, "2026-09-21", "2028-09-21"),
+                 ("BOL-001", 10_000_000, 9.5, "2026-07-01", None)]
 
     @staticmethod
-    def _legacy(fixed_df, ciclos):
+    def _legacy(productos, ciclos):
         """Copia del compute_fixed_income_cycle_returns anterior al historial."""
         out = {c: 0.0 for c in ciclos}
-        for _, prod in fixed_df.iterrows():
-            r_m = (1 + prod["tea"]) ** (1 / 12) - 1
-            saldo = prod["capital_invertido"]
+        for _, capital, tea, apertura, venc in productos:
+            r_m = (1 + tea / 100) ** (1 / 12) - 1
+            saldo = capital
+            apertura = pd.Timestamp(apertura)
+            venc = pd.Timestamp(venc) if venc else pd.NaT
             for ciclo in sorted(ciclos):
                 inicio, fin = inv._cycle_bounds(ciclo)
-                if prod["fecha_apertura"] >= fin:
+                if apertura >= fin:
                     continue
-                if pd.notna(prod["fecha_vencimiento"]) and prod["fecha_vencimiento"] <= inicio:
+                if pd.notna(venc) and venc <= inicio:
                     continue
-                desde = max(inicio, prod["fecha_apertura"])
-                hasta = fin if pd.isna(prod["fecha_vencimiento"]) else min(fin, prod["fecha_vencimiento"])
+                desde = max(inicio, apertura)
+                hasta = fin if pd.isna(venc) else min(fin, venc)
                 if hasta <= desde:
                     continue
                 interes = saldo * r_m * (hasta - desde).days / (fin - inicio).days
@@ -199,84 +207,110 @@ class TestEquivalencia(unittest.TestCase):
                 saldo += interes
         return out
 
-    def _vencimientos(self, foto):
-        return foto.dropna(subset=["fecha_vencimiento"]).set_index("id_producto")["fecha_vencimiento"].to_dict()
-
-    def _comparar(self, timeline, foto):
-        nuevo = inv.compute_fixed_income_cycle_returns(timeline, CICLOS)
-        viejo = self._legacy(foto, CICLOS)
+    def test_historial_solo_con_aperturas(self):
+        movs = _movs(*[(a, p, "Apertura", c, tea, "CDT", "Banco", v)
+                       for p, c, tea, a, v in self.PRODUCTOS])
+        tl = inv.build_fixed_timeline(movs, CICLOS)
+        nuevo = inv.compute_fixed_income_cycle_returns(tl, CICLOS)
+        viejo = self._legacy(self.PRODUCTOS, CICLOS)
         for fila in nuevo.itertuples():
             self.assertAlmostEqual(fila.interes_renta_fija, viejo[fila.ciclo], places=4, msg=fila.ciclo)
 
-    def test_modo_degradado_desde_la_foto(self):
-        foto = _foto(*self.FOTO)
-        tl = inv.build_fixed_timeline(inv.fixed_movements_from_snapshot(foto), CICLOS,
-                                      self._vencimientos(foto))
-        self._comparar(tl, foto)
 
-    def test_historial_solo_con_aperturas(self):
-        foto = _foto(*self.FOTO)
-        movs = _movs(*[(a, p, "Apertura", c, tea) for p, c, tea, a, _ in self.FOTO])
-        tl = inv.build_fixed_timeline(movs, CICLOS, self._vencimientos(foto))
-        self._comparar(tl, foto)
+class TestDetalleRentaFija(unittest.TestCase):
 
-    def test_foto_con_retiro_como_fila_negativa(self):
-        """La solución temporal (retiro como fila aparte con capital negativo)
-        sigue dando lo mismo que antes en modo degradado."""
-        foto = _foto(("BOL-001", 10_000_000, 9.5, "2026-07-01", None),
-                     ("BOL-001-R", -3_000_000, 9.5, "2026-10-01", None))
-        tl = inv.build_fixed_timeline(inv.fixed_movements_from_snapshot(foto), CICLOS)
-        self._comparar(tl, foto)
-
-
-class TestConciliacionYDetalle(unittest.TestCase):
-
-    def setUp(self):
-        self.movs = _movs(BASE,
-                          ("2026-09-01", "BOL-001", "Aporte", 5_000_000, None),
-                          ("2026-12-05", "BOL-001", "Aporte", 5_000_000, None))
-        self.tl = inv.build_fixed_timeline(self.movs, CICLOS)
-
-    def test_criterio_7_una_fila_por_producto(self):
-        foto = _foto(("BOL-001", 20_000_000, 9.5, "2026-07-01", None))
-        fixed = inv.derive_fixed_from_ledger(self.tl, self.movs, foto)
+    def test_criterio_7_una_fila_por_producto_con_metadatos_de_la_apertura(self):
+        movs = _movs(BASE[:5] + ("Bolsillo", "Lulo Bank", None),
+                     ("2026-09-01", "BOL-001", "Aporte", 5_000_000, None),
+                     ("2026-12-05", "BOL-001", "Aporte", 5_000_000, None))
+        fixed = inv.derive_fixed_from_ledger(inv.build_fixed_timeline(movs, CICLOS), movs)
         self.assertEqual(len(fixed), 1)
         fila = fixed.iloc[0]
         self.assertAlmostEqual(fila["capital_invertido"], 20_000_000)
         self.assertGreater(fila["saldo"], 20_000_000)
         self.assertEqual(fila["fecha_apertura"], pd.Timestamp("2026-07-01"))
-        self.assertEqual(fila["entidad"], "Banco")
+        self.assertEqual((fila["tipo_producto"], fila["entidad"]), ("Bolsillo", "Lulo Bank"))
+        self.assertTrue(pd.isna(fila["fecha_vencimiento"]))
         self.assertTrue(fila["activo"])
 
-    def test_criterio_5_conciliacion_cuadra(self):
-        foto = _foto(("BOL-001", 20_000_000, 9.5, "2026-07-01", None))
-        fixed = inv.derive_fixed_from_ledger(self.tl, self.movs, foto)
-        self.assertTrue(inv.reconcile_fixed(fixed, foto).empty)
+    def test_sin_metadatos_muestra_guion(self):
+        movs = _movs(BASE)
+        fila = inv.derive_fixed_from_ledger(inv.build_fixed_timeline(movs, CICLOS), movs).iloc[0]
+        self.assertEqual((fila["tipo_producto"], fila["entidad"]), ("—", "—"))
 
-    def test_criterio_5_conciliacion_detecta_diferencias(self):
-        foto = _foto(("BOL-001", 10_000_000, 9.0, "2026-07-01", None),
-                     ("CDT-009", 1_000_000, 8.0, "2026-07-01", None))
-        fixed = inv.derive_fixed_from_ledger(self.tl, self.movs, foto)
-        reconc = inv.reconcile_fixed(fixed, foto)
-        campos = set(zip(reconc["producto"], reconc["campo"]))
-        self.assertEqual(campos, {("BOL-001", "capital (COP)"), ("BOL-001", "TEA (%)"),
-                                  ("CDT-009", "producto")})
-        cap = reconc[reconc["campo"] == "capital (COP)"].iloc[0]
-        self.assertAlmostEqual(cap["diferencia"], 10_000_000)
-
-    def test_conciliacion_ignora_vencidos(self):
-        movs = _movs(BASE, ("2026-11-01", "BOL-001", "Vencimiento", 0, None))
+    def test_vencimiento_pactado_cierra_el_producto(self):
+        movs = _movs(("2026-06-27", "CDT-001", "Apertura", 1_000_000, 8.0, "CDT", "Banco", "2026-11-27"))
         tl = inv.build_fixed_timeline(movs, CICLOS)
-        foto = _foto(("BOL-001", 10_000_000, 9.5, "2026-07-01", "2026-11-01"))
-        fixed = inv.derive_fixed_from_ledger(tl, movs, foto)
-        self.assertFalse(fixed.iloc[0]["activo"])
-        self.assertTrue(inv.reconcile_fixed(fixed, foto).empty)
+        fila = inv.derive_fixed_from_ledger(tl, movs).iloc[0]
+        self.assertFalse(fila["activo"])
+        self.assertEqual(fila["fecha_vencimiento"], pd.Timestamp("2026-11-27"))
+        self.assertTrue((tl[tl["ciclo"] > "2026-11"]["interes"] == 0).all())
+
+    def test_vencimiento_registrado_manda_sobre_el_pactado(self):
+        # se canceló antes de lo pactado
+        movs = _movs(("2026-06-27", "CDT-001", "Apertura", 1_000_000, 8.0, "CDT", "Banco", "2027-06-27"),
+                     ("2026-10-02", "CDT-001", "Vencimiento", 0, None))
+        tl = inv.build_fixed_timeline(movs, CICLOS)
+        fila = inv.derive_fixed_from_ledger(tl, movs).iloc[0]
+        self.assertFalse(fila["activo"])
+        self.assertEqual(fila["fecha_vencimiento"], pd.Timestamp("2026-10-02"))
 
     def test_load_fixed_movements_valida(self):
         with self.assertRaises(ValueError):
             inv.load_fixed_movements(pd.DataFrame({"Fecha": ["2026-07-01"], "Producto": ["X"]}))
         with self.assertRaises(ValueError):
             _movs(("2026-07-01", "X", "Apertura", 1_000, None))
+
+    def test_columnas_opcionales_pueden_faltar(self):
+        movs = inv.load_fixed_movements(pd.DataFrame({
+            "Fecha": ["2026-07-01"], "Producto": ["X"], "Tipo": ["Apertura"],
+            "Monto (COP)": [1_000], "TEA (%)": [9.0]}))
+        self.assertEqual(inv.scheduled_maturities(movs), {})
+
+
+class TestAvisos(unittest.TestCase):
+    """Las inconsistencias de los historiales llegan a la lista de avisos."""
+
+    def test_renta_fija(self):
+        avisos = []
+        movs = _movs(BASE,
+                     ("2026-10-01", "BOL-001", "Retiro", 99_000_000, None),
+                     ("2026-10-05", "BOL-001", "Vencimiento", 0, None),
+                     ("2026-10-09", "BOL-001", "Aporte", 1_000, None),
+                     ("2026-10-10", "BOL-001", "Traslado", 1_000, None), avisos=avisos)
+        inv.build_fixed_timeline(movs, CICLOS, avisos)
+        texto = " | ".join(avisos)
+        self.assertIn("no reconocidos", texto)
+        self.assertIn("supera el saldo", texto)
+        self.assertIn("ya vencido", texto)
+        self.assertEqual(sum("Traslado" in a for a in avisos), 1)   # un tipo desconocido avisa una vez
+
+    def test_renta_variable(self):
+        avisos = []
+        tx = _tx([("2026-07-10", None, "Aporte", None, 100),
+                  ("2026-07-27", "VT", "Compra", 2, 300),
+                  ("2026-08-25", "VT", "Venta", 5, 500),
+                  ("2026-08-26", "DT", "Compra", None, 50),
+                  ("2026-08-27", None, "Deposito", None, 50)], avisos)
+        ciclos = inv.cycle_range(tx["ciclo"].min(), tx["ciclo"].max())
+        inv.build_position_timeline(tx, ciclos, avisos)
+        inv.build_cash_timeline(tx, ciclos, avisos)
+        texto = " | ".join(avisos)
+        self.assertIn("no reconocidos", texto)
+        self.assertIn("sin Cantidad", texto)
+        self.assertIn("supera las", texto)
+        self.assertIn("efectivo queda en -200.00", texto)
+        self.assertEqual(sum("efectivo queda" in a for a in avisos), 1)   # se avisa una vez
+
+    def test_historial_limpio_no_avisa(self):
+        avisos = []
+        tx = _tx([("2026-07-10", None, "Aporte", None, 1000),
+                  ("2026-07-27", "VT", "Compra", 2, 300)], avisos)
+        ciclos = inv.cycle_range(tx["ciclo"].min(), tx["ciclo"].max())
+        inv.build_position_timeline(tx, ciclos, avisos)
+        inv.build_cash_timeline(tx, ciclos, avisos)
+        inv.build_fixed_timeline(_movs(BASE, avisos=avisos), CICLOS, avisos)
+        self.assertEqual(avisos, [])
 
 
 class TestPreciosPorCiclo(unittest.TestCase):
@@ -316,6 +350,22 @@ class TestPreciosPorCiclo(unittest.TestCase):
 
 
 class TestRentaVariableLedger(unittest.TestCase):
+
+    def test_posiciones_con_nombre_y_precio_de_referencia(self):
+        tx = inv.load_transactions(pd.DataFrame({
+            "Fecha": ["2026-07-10", "2026-07-27", "2026-08-25", "2026-09-10"],
+            "Ticker": [None, "VT", "VT", "SGOV"],
+            "Nombre": ["", "Vanguard Total World", "", ""],
+            "Tipo": ["Aporte", "Compra", "Compra", "Compra"],
+            "Cantidad": [None, 2, 1, 3],
+            "Precio (USD)": [None, 150.0, 160.0, None],
+            "Monto Total (USD)": [1000, 301, 161, 300]}))
+        pos = inv.derive_positions_from_ledger(tx).set_index("ticker")
+        self.assertEqual(pos.loc["VT", "nombre"], "Vanguard Total World")
+        self.assertEqual(pos.loc["SGOV", "nombre"], "SGOV")          # sin Nombre: el ticker
+        self.assertEqual(pos.loc["VT", "precio_referencia"], 160.0)   # última operación
+        self.assertEqual(pos.loc["SGOV", "precio_referencia"], 100.0) # sin precio: monto/cantidad
+        self.assertAlmostEqual(pos.loc["VT", "costo_base"], 462.0)
 
     def test_identidad_contable(self):
         """valor de mercado + efectivo − aportes netos = recaudo acumulado."""
