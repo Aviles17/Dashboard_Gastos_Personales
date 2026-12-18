@@ -16,10 +16,24 @@ ledger se derivan, ciclo por ciclo, la cantidad de acciones y el costo base
 reales; el snapshot queda para metadatos (nombre) y como control de
 reconciliación (ver reconcile_positions).
 
+Lo mismo vale para la renta fija: `Movimientos_Fijo.csv` (aperturas, aportes,
+retiros, cambios de tasa y vencimientos) es la fuente de verdad, y
+`Portafolio_Fijo.csv` es la foto (metadatos + control). Sin historial, la foto
+se convierte en un historial sintético de una apertura por fila (modo
+degradado: capital y TEA de hoy aplicados desde la apertura).
+
+CICLOS: un ciclo 'YYYY-MM' va del día 17 de ese mes al 16 del siguiente, el
+mismo corte que usa el pipeline de gastos (ver cycle_of / _cycle_bounds).
+
 Esquemas internos (agnósticos de la fuente, para que cambiar de dónde vienen
 los datos no obligue a tocar el resto del código):
-  - fixed_df:    id_producto, tipo_producto, entidad, capital_invertido, tea,
-                 moneda, fecha_apertura, fecha_vencimiento
+  - fixed_snapshot_df: id_producto, tipo_producto, entidad, capital_invertido,
+                 tea, moneda, fecha_apertura, fecha_vencimiento (la foto)
+  - fixed_mov_df: fecha, ciclo, id_producto, tipo, monto, tea, flujo
+  - fixed_timeline_df: id_producto, ciclo, capital, saldo, tea, interes,
+                 flujo_neto, activo
+  - fixed_df:    fixed_snapshot_df + saldo, activo (una fila por producto,
+                 estado actual según el historial)
   - tx_df:       fecha, ciclo, ticker, tipo, componente, cantidad, precio,
                  comision, monto, flujo_efectivo
   - timeline_df: id_posicion, ciclo, cantidad, costo_base, flujo_neto
@@ -64,6 +78,40 @@ def _log_twelve_data_error(endpoint: str, resp: requests.Response | None, data: 
 
 
 # ------------------------------------------------------------------------------
+# CICLOS (corte del día 17, igual que gastos)
+# ------------------------------------------------------------------------------
+CYCLE_START_DAY = 17
+
+
+def cycle_of(fecha) -> str:
+    """Ciclo 'YYYY-MM' de una fecha: día >= 17 -> ese mes; día < 17 -> mes
+    anterior. Correr la fecha 16 días hacia atrás hace exactamente eso (el 17
+    cae en el día 1 del mismo mes; el 16, en el mes anterior) sin casos
+    especiales para meses de distinta longitud."""
+    return (pd.Timestamp(fecha) - pd.Timedelta(days=CYCLE_START_DAY - 1)).strftime("%Y-%m")
+
+
+def assign_cycle(fechas: pd.Series) -> pd.Series:
+    """Versión vectorizada de cycle_of (misma regla)."""
+    return (pd.to_datetime(fechas) - pd.Timedelta(days=CYCLE_START_DAY - 1)).dt.strftime("%Y-%m")
+
+
+def cycle_range(desde: str, hasta: str) -> list[str]:
+    """Todos los ciclos entre dos ciclos (inclusive), sin huecos. Importa para
+    la renta fija: un ciclo faltante en la lista es interés que no se reporta."""
+    if desde > hasta:
+        return []
+    return [str(p) for p in pd.period_range(desde, hasta, freq="M")]
+
+
+def _cycle_bounds(ciclo: str) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """[YYYY-MM-17, YYYY-(MM+1)-17): inicio incluido, fin excluido."""
+    inicio = pd.Timestamp(ciclo) + pd.Timedelta(days=CYCLE_START_DAY - 1)
+    fin = inicio + pd.DateOffset(months=1)
+    return inicio, fin
+
+
+# ------------------------------------------------------------------------------
 # CARGA DESDE CSV (renta fija / renta variable)
 # ------------------------------------------------------------------------------
 def load_fixed_income(df_raw: pd.DataFrame) -> pd.DataFrame:
@@ -83,6 +131,336 @@ def load_fixed_income(df_raw: pd.DataFrame) -> pd.DataFrame:
         "fecha_apertura": pd.to_datetime(df_raw["Fecha Apertura"]),
         "fecha_vencimiento": pd.to_datetime(df_raw["Fecha Vencimiento"], errors="coerce"),
     })
+
+
+# ------------------------------------------------------------------------------
+# HISTORIAL DE RENTA FIJA (fuente de verdad de CDT / alcancías / bolsillos)
+# ------------------------------------------------------------------------------
+FIJO_APERTURA = "Apertura"
+FIJO_APORTE = "Aporte"
+FIJO_RETIRO = "Retiro"
+FIJO_CAMBIO_TASA = "CambioTasa"
+FIJO_VENCIMIENTO = "Vencimiento"
+
+# Igual que en Transacciones.csv: el CSV guarda la magnitud y el signo lo da
+# el tipo. En un vencimiento el monto real que sale es el saldo calculado (ver
+# _aplicar_movimiento_fijo); el signo acá es solo para la columna `flujo`.
+_SIGNO_FIJO = {
+    FIJO_APERTURA: +1,
+    FIJO_APORTE: +1,
+    FIJO_RETIRO: -1,
+    FIJO_CAMBIO_TASA: 0,
+    FIJO_VENCIMIENTO: -1,
+}
+
+_FIXED_MOV_COLS = ["fecha", "ciclo", "id_producto", "tipo", "monto", "tea", "flujo"]
+_FIXED_TIMELINE_COLS = ["id_producto", "ciclo", "capital", "saldo", "tea",
+                        "interes", "flujo_neto", "activo"]
+FIXED_COLS = ["id_producto", "tipo_producto", "entidad", "capital_invertido", "tea",
+              "moneda", "fecha_apertura", "fecha_vencimiento", "saldo", "activo"]
+
+
+def load_fixed_movements(df_raw: pd.DataFrame) -> pd.DataFrame:
+    """Normaliza el historial de renta fija (Movimientos_Fijo.csv).
+
+    Columnas: Fecha, Producto, Tipo (Apertura/Aporte/Retiro/CambioTasa/
+    Vencimiento), Monto (COP) (magnitud; el signo lo da Tipo), TEA (%)
+    (obligatoria en Apertura y CambioTasa), Notas.
+
+    Una Apertura o un CambioTasa sin TEA hace imposible calcular el interés,
+    así que se rechaza el archivo en vez de inventar una tasa.
+    """
+    faltantes = [c for c in ("Fecha", "Producto", "Tipo", "Monto (COP)", "TEA (%)")
+                 if c not in df_raw.columns]
+    if faltantes:
+        raise ValueError(f"Movimientos_Fijo.csv: faltan columnas obligatorias {faltantes}")
+
+    df = pd.DataFrame({
+        "fecha": pd.to_datetime(df_raw["Fecha"]).dt.normalize(),
+        "id_producto": df_raw["Producto"].astype(str).str.strip(),
+        "tipo": df_raw["Tipo"].astype(str).str.strip(),
+        "monto": pd.to_numeric(df_raw["Monto (COP)"], errors="coerce").fillna(0.0).abs(),
+        "tea": pd.to_numeric(df_raw["TEA (%)"], errors="coerce") / 100.0,
+    })
+
+    sin_tasa = df[df["tipo"].isin([FIJO_APERTURA, FIJO_CAMBIO_TASA]) & df["tea"].isna()]
+    if not sin_tasa.empty:
+        detalle = ", ".join(f"{r.id_producto} {r.tipo} {r.fecha.date()}"
+                            for r in sin_tasa.itertuples())
+        raise ValueError(f"Movimientos_Fijo.csv: falta 'TEA (%)' en {detalle}")
+
+    desconocidos = sorted(set(df["tipo"]) - set(_SIGNO_FIJO))
+    if desconocidos:
+        logger.warning("Renta fija: tipos de movimiento no reconocidos, se ignoran: %s",
+                       desconocidos)
+
+    df["ciclo"] = assign_cycle(df["fecha"])
+    df["flujo"] = df["tipo"].map(_SIGNO_FIJO).fillna(0).astype(float) * df["monto"]
+    return df[_FIXED_MOV_COLS].sort_values("fecha", kind="stable").reset_index(drop=True)
+
+
+def fixed_movements_from_snapshot(fixed_snapshot_df: pd.DataFrame) -> pd.DataFrame:
+    """Modo degradado: convierte la foto en un historial de una Apertura por
+    fila. Es lo que hacía el cálculo antes de existir el historial (capital y
+    TEA de hoy aplicados desde la apertura), así que sin Movimientos_Fijo.csv
+    los números no cambian.
+
+    El monto conserva su signo: una fila con capital negativo (retiro
+    registrado como fila aparte en la foto) sigue restando, como antes.
+    """
+    df = pd.DataFrame({
+        "fecha": pd.to_datetime(fixed_snapshot_df["fecha_apertura"]).dt.normalize(),
+        "id_producto": fixed_snapshot_df["id_producto"].astype(str),
+        "tipo": FIJO_APERTURA,
+        "monto": fixed_snapshot_df["capital_invertido"].astype(float),
+        "tea": fixed_snapshot_df["tea"].astype(float),
+    })
+    df["ciclo"] = assign_cycle(df["fecha"]) if not df.empty else pd.Series(dtype=str)
+    df["flujo"] = df["monto"]
+    return df[_FIXED_MOV_COLS].sort_values("fecha", kind="stable").reset_index(drop=True)
+
+
+def _tasa_mensual(tea: float) -> float:
+    return (1 + tea) ** (1 / 12) - 1 if pd.notna(tea) else 0.0
+
+
+def _con_vencimiento_implicito(producto: str, eventos: list[tuple], vencimiento) -> list[tuple]:
+    """Agrega el vencimiento de la foto como evento cuando el historial no
+    registra uno para la vida actual del producto (posterior a su última
+    Apertura). Sin esto, un CDT con fecha de vencimiento conocida seguiría
+    rindiendo para siempre si nadie anota el movimiento `Vencimiento`."""
+    if vencimiento is None or pd.isna(vencimiento):
+        return eventos
+    aperturas = [e[0] for e in eventos if e[1] == FIJO_APERTURA]
+    if not aperturas:
+        return eventos
+    ultima_apertura = max(aperturas)
+    vencimiento = pd.Timestamp(vencimiento).normalize()
+    if vencimiento <= ultima_apertura:
+        return eventos
+    if any(e[1] == FIJO_VENCIMIENTO and e[0] >= ultima_apertura for e in eventos):
+        return eventos
+    # sort estable: si cae el mismo día que otro movimiento, va después
+    return sorted(eventos + [(vencimiento, FIJO_VENCIMIENTO, 0.0, float("nan"))],
+                  key=lambda e: e[0])
+
+
+def _aplicar_movimiento_fijo(producto: str, estado: dict, fecha: pd.Timestamp,
+                             tipo: str, monto: float, tea: float) -> float:
+    """Aplica un movimiento al estado del producto y devuelve el flujo de
+    efectivo que entra (+) o sale (−) del producto."""
+    dia = fecha.date()
+    if tipo == FIJO_APERTURA:
+        if estado["activo"]:
+            # Otra Apertura con el producto abierto: se trata como aporte
+            # (también cubre la foto con un producto repetido en varias filas).
+            logger.warning("Renta fija: Apertura de %s el %s con el producto ya abierto; "
+                           "se suma como aporte", producto, dia)
+            if pd.notna(tea) and abs(tea - estado["tea"]) > 1e-12:
+                logger.warning("Renta fija: esa Apertura trae otra TEA (%.4f%% vs %.4f%%); "
+                               "se mantiene la vigente: usá CambioTasa para cambiarla",
+                               tea * 100, estado["tea"] * 100)
+        else:
+            estado.update(activo=True, capital=0.0, saldo=0.0, tea=float(tea))
+        estado["capital"] += monto
+        estado["saldo"] += monto
+        return monto
+
+    if not estado["activo"]:
+        if tipo != FIJO_VENCIMIENTO:
+            logger.warning("Renta fija: %s de %s el %s sobre un producto sin abrir o ya "
+                           "vencido; se ignora", tipo, producto, dia)
+        return 0.0
+
+    if tipo == FIJO_APORTE:
+        estado["capital"] += monto
+        estado["saldo"] += monto
+        return monto
+    if tipo == FIJO_RETIRO:
+        if monto > estado["saldo"] + 1e-6:
+            logger.warning("Renta fija: retiro de %s el %s por %.2f supera el saldo %.2f; "
+                           "se retira el saldo", producto, dia, monto, estado["saldo"])
+        retirado = min(monto, estado["saldo"])
+        estado["saldo"] -= retirado
+        estado["capital"] = max(0.0, estado["capital"] - retirado)
+        return -retirado
+    if tipo == FIJO_CAMBIO_TASA:
+        estado["tea"] = float(tea)
+        return 0.0
+    if tipo == FIJO_VENCIMIENTO:
+        pagado = estado["saldo"]
+        estado.update(activo=False, capital=0.0, saldo=0.0)
+        return -pagado
+    return 0.0  # tipo desconocido: ya se avisó en load_fixed_movements
+
+
+def build_fixed_timeline(fixed_mov_df: pd.DataFrame, ciclos: list[str],
+                         vencimientos: dict | None = None) -> pd.DataFrame:
+    """Estado de cada producto de renta fija al CIERRE de cada ciclo, más el
+    interés y el flujo de capital DURANTE el ciclo.
+
+    Cada movimiento se aplica en su fecha exacta: el interés del ciclo se
+    calcula por tramos de días, cada uno con el saldo y la TEA vigentes en ese
+    tramo, así que un aporte, un retiro o un cambio de tasa a mitad de ciclo
+    solo afecta los días desde su fecha (nunca hacia atrás).
+
+        interés_tramo = saldo × r_mensual(TEA) × días_tramo / días_ciclo
+
+    El interés se capitaliza al cierre del ciclo (como hacía el cálculo
+    anterior). El capital aportado NO es interés: entra por `flujo_neto`, que
+    cumple saldo_fin − saldo_inicio − flujo_neto = interés. Si el producto
+    vence a mitad de ciclo, el interés de ese ciclo se paga junto con el saldo.
+
+    `vencimientos` ({producto: fecha}, de la foto) cierra los productos cuyo
+    historial no registra el `Vencimiento` (ver _con_vencimiento_implicito).
+    """
+    ciclos_sorted = sorted(ciclos)
+    if not ciclos_sorted or fixed_mov_df.empty:
+        return pd.DataFrame([], columns=_FIXED_TIMELINE_COLS)
+
+    pedidos = set(ciclos_sorted)
+    ultimo = ciclos_sorted[-1]
+    _, fin_ultimo = _cycle_bounds(ultimo)
+    vencimientos = vencimientos or {}
+
+    rows = []
+    movs_ordenados = fixed_mov_df.sort_values("fecha", kind="stable")
+    for producto, movs in movs_ordenados.groupby("id_producto", sort=False):
+        eventos = [(t.fecha, t.tipo, float(t.monto), t.tea) for t in movs.itertuples()]
+        eventos = _con_vencimiento_implicito(producto, eventos, vencimientos.get(producto))
+
+        posteriores = [e for e in eventos if e[0] >= fin_ultimo and e[1] != FIJO_VENCIMIENTO]
+        if posteriores:
+            logger.warning("Renta fija: %s tiene movimientos posteriores al último ciclo "
+                           "(%s); no se reflejan", producto, ultimo)
+
+        estado = {"activo": False, "capital": 0.0, "saldo": 0.0, "tea": 0.0}
+        idx = 0
+        # Se recorren TODOS los ciclos desde el primer movimiento (aunque no
+        # estén pedidos) para que el saldo capitalice sin huecos.
+        for ciclo in cycle_range(cycle_of(eventos[0][0]), ultimo):
+            inicio, fin = _cycle_bounds(ciclo)
+            dias_ciclo = (fin - inicio).days
+            interes = 0.0
+            flujo = 0.0
+            cursor = inicio
+            while idx < len(eventos) and eventos[idx][0] < fin:
+                fecha, tipo, monto, tea = eventos[idx]
+                idx += 1
+                if estado["activo"] and fecha > cursor:
+                    interes += (estado["saldo"] * _tasa_mensual(estado["tea"])
+                                * (fecha - cursor).days / dias_ciclo)
+                cursor = max(cursor, fecha)
+                flujo += _aplicar_movimiento_fijo(producto, estado, fecha, tipo, monto, tea)
+
+            if estado["activo"]:
+                interes += (estado["saldo"] * _tasa_mensual(estado["tea"])
+                            * (fin - cursor).days / dias_ciclo)
+                estado["saldo"] += interes
+            else:
+                # venció en el ciclo: el interés devengado sale con el saldo
+                flujo -= interes
+
+            if ciclo in pedidos:
+                rows.append({"id_producto": producto, "ciclo": ciclo,
+                             "capital": estado["capital"], "saldo": estado["saldo"],
+                             "tea": estado["tea"], "interes": interes,
+                             "flujo_neto": flujo, "activo": estado["activo"]})
+
+    return pd.DataFrame(rows, columns=_FIXED_TIMELINE_COLS)
+
+
+def derive_fixed_from_ledger(fixed_timeline_df: pd.DataFrame, fixed_mov_df: pd.DataFrame,
+                             fixed_snapshot_df: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Una fila por producto con su estado al cierre del último ciclo: capital
+    neto aportado, saldo (capital + interés capitalizado) y TEA vigente.
+
+    De la foto salen los metadatos que el historial no trae (tipo, entidad,
+    moneda) y la fecha de vencimiento si el historial no registra una. Un
+    producto con varios aportes aparece una sola vez.
+    """
+    if fixed_timeline_df.empty:
+        return pd.DataFrame([], columns=FIXED_COLS)
+
+    estado_final = (fixed_timeline_df.sort_values("ciclo", kind="stable")
+                    .groupby("id_producto", sort=False).tail(1).set_index("id_producto"))
+    meta = None
+    if fixed_snapshot_df is not None and not fixed_snapshot_df.empty:
+        meta = fixed_snapshot_df.drop_duplicates("id_producto").set_index("id_producto")
+
+    rows = []
+    for producto in dict.fromkeys(fixed_mov_df["id_producto"]):
+        if producto not in estado_final.index:
+            continue
+        fin = estado_final.loc[producto]
+        movs = fixed_mov_df[fixed_mov_df["id_producto"] == producto]
+        aperturas = movs[movs["tipo"] == FIJO_APERTURA]["fecha"]
+        venc_hist = movs[(movs["tipo"] == FIJO_VENCIMIENTO)
+                         & (movs["fecha"] >= (aperturas.max() if not aperturas.empty else movs["fecha"].min()))]["fecha"]
+        m = meta.loc[producto] if meta is not None and producto in meta.index else None
+        if not venc_hist.empty:
+            fecha_vencimiento = venc_hist.max()
+        elif m is not None:
+            fecha_vencimiento = m["fecha_vencimiento"]
+        else:
+            fecha_vencimiento = pd.NaT
+        rows.append({
+            "id_producto": producto,
+            "tipo_producto": str(m["tipo_producto"]) if m is not None else "—",
+            "entidad": str(m["entidad"]) if m is not None else "—",
+            "capital_invertido": float(fin["capital"]),
+            "tea": float(fin["tea"]),
+            "moneda": str(m["moneda"]) if m is not None else "COP",
+            "fecha_apertura": aperturas.min() if not aperturas.empty else movs["fecha"].min(),
+            "fecha_vencimiento": fecha_vencimiento,
+            "saldo": float(fin["saldo"]),
+            "activo": bool(fin["activo"]),
+        })
+    return pd.DataFrame(rows, columns=FIXED_COLS)
+
+
+def reconcile_fixed(fixed_df: pd.DataFrame, fixed_snapshot_df: pd.DataFrame,
+                    tol_capital: float = 1.0, tol_tea_pct: float = 1e-4) -> pd.DataFrame:
+    """Compara el estado que sale del historial contra la foto
+    (Portafolio_Fijo.csv) y devuelve solo las divergencias.
+
+    Se compara el CAPITAL (aportes − retiros), no el saldo con intereses:
+    `Capital Invertido (COP)` de la foto es capital, y el interés capitalizado
+    lo calcula la app. También la TEA vigente (en %). Los productos vencidos
+    según el historial no se comparan: la foto puede seguir listándolos.
+    Si la foto repite un producto en varias filas, su capital se suma.
+    """
+    columnas = ["producto", "campo", "historial", "foto", "diferencia"]
+    if fixed_df.empty and fixed_snapshot_df.empty:
+        return pd.DataFrame([], columns=columnas)
+
+    hist = fixed_df.set_index("id_producto")
+    foto = fixed_snapshot_df.groupby("id_producto").agg(
+        capital_invertido=("capital_invertido", "sum"), tea=("tea", "first"))
+
+    filas = []
+    for producto in sorted(set(hist.index) | set(foto.index)):
+        if producto not in foto.index:
+            if bool(hist.loc[producto, "activo"]):
+                filas.append({"producto": producto, "campo": "producto",
+                              "historial": "presente", "foto": "ausente", "diferencia": "—"})
+            continue
+        if producto not in hist.index:
+            filas.append({"producto": producto, "campo": "producto",
+                          "historial": "ausente", "foto": "presente", "diferencia": "—"})
+            continue
+        if not bool(hist.loc[producto, "activo"]):
+            continue
+        a, b = float(hist.loc[producto, "capital_invertido"]), float(foto.loc[producto, "capital_invertido"])
+        if abs(a - b) > tol_capital:
+            filas.append({"producto": producto, "campo": "capital (COP)",
+                          "historial": round(a, 2), "foto": round(b, 2), "diferencia": round(a - b, 2)})
+        a, b = float(hist.loc[producto, "tea"]) * 100, float(foto.loc[producto, "tea"]) * 100
+        if abs(a - b) > tol_tea_pct:
+            filas.append({"producto": producto, "campo": "TEA (%)",
+                          "historial": round(a, 4), "foto": round(b, 4), "diferencia": round(a - b, 4)})
+
+    return pd.DataFrame(filas, columns=columnas)
 
 
 def load_variable_positions(df_raw: pd.DataFrame) -> pd.DataFrame:
@@ -158,17 +536,19 @@ def load_transactions(df_raw: pd.DataFrame) -> pd.DataFrame:
     if faltantes:
         raise ValueError(f"Transacciones.csv: faltan columnas obligatorias {faltantes}")
 
+    vacia = pd.Series(float("nan"), index=df_raw.index)
     df = pd.DataFrame({
         "fecha": pd.to_datetime(df_raw["Fecha"]),
         "ticker": df_raw["Ticker"].fillna("").astype(str).str.strip(),
         "tipo": df_raw["Tipo"].astype(str).str.strip(),
         "componente": df_raw.get("Componente", pd.Series("", index=df_raw.index)).fillna("").astype(str).str.strip(),
-        "cantidad": pd.to_numeric(df_raw.get("Cantidad"), errors="coerce").fillna(0.0),
-        "precio": pd.to_numeric(df_raw.get("Precio (USD)"), errors="coerce"),
-        "comision": pd.to_numeric(df_raw.get("Comision (USD)"), errors="coerce").fillna(0.0),
+        # columnas opcionales: si faltan, Series de NaN (no None, que rompe to_numeric)
+        "cantidad": pd.to_numeric(df_raw.get("Cantidad", vacia), errors="coerce").fillna(0.0),
+        "precio": pd.to_numeric(df_raw.get("Precio (USD)", vacia), errors="coerce"),
+        "comision": pd.to_numeric(df_raw.get("Comision (USD)", vacia), errors="coerce").fillna(0.0),
         "monto": pd.to_numeric(df_raw["Monto Total (USD)"], errors="coerce").fillna(0.0).abs(),
     })
-    df["ciclo"] = df["fecha"].dt.strftime("%Y-%m")
+    df["ciclo"] = assign_cycle(df["fecha"])
     df["flujo_efectivo"] = df["tipo"].map(_SIGNO_EFECTIVO).fillna(0).astype(float) * df["monto"]
 
     desconocidos = sorted(set(df["tipo"]) - set(_SIGNO_EFECTIVO))
@@ -259,7 +639,7 @@ def build_snapshot_timeline(var_pos_df: pd.DataFrame, ciclos: list[str]) -> pd.D
         # El ciclo de la compra cuenta: se compara contra el FIN del ciclo, no
         # contra su inicio, para que una compra a mitad de mes no se pierda.
         activos = [c for c in sorted(ciclos)
-                   if pd.Timestamp(c) + pd.DateOffset(months=1) > pos["fecha_compra"]]
+                   if _cycle_bounds(c)[1] > pos["fecha_compra"]]
         for i, ciclo in enumerate(activos):
             rows.append({"id_posicion": pos["id_posicion"], "ciclo": ciclo,
                          "cantidad": pos["cantidad"], "costo_base": pos["costo_base"],
@@ -474,14 +854,22 @@ def fetch_usd_cop_rate_fallback() -> float | None:
     return None
 
 
-def fetch_historical_monthly_series(symbols: list[str], api_key: str | None,
-                                     outputsize: int = 36) -> pd.DataFrame:
-    """Cierres mensuales históricos por símbolo (tickers o pares de divisa
-    como 'USD/COP'), vía Twelve Data time_series. Pide TODOS los símbolos en
-    una sola llamada batched (Twelve Data soporta 'symbol=A,B,C') en vez de
-    una llamada por símbolo, para no comerse el límite de créditos/minuto del
-    plan gratuito. Devuelve columnas: simbolo, fecha, precio. DataFrame vacío
-    si no hay key o falla la llamada."""
+def fetch_historical_daily_series(symbols: list[str], api_key: str | None,
+                                   desde=None) -> pd.DataFrame:
+    """Cierres DIARIOS históricos por símbolo vía Twelve Data time_series, desde
+    `desde` (inclusive) hasta hoy. Diarios y no mensuales porque el ciclo
+    cierra el día 16: con barras mensuales el precio de fin de ciclo era el
+    del fin de mes anterior, con ~2 semanas de desfase.
+
+    Pide TODOS los símbolos en una sola llamada batched ('symbol=A,B,C'), lo
+    que ahorra viajes de red. Twelve Data cobra 1 crédito por símbolo sin
+    importar cuántas barras devuelva, así que pasar de mensual a diario no
+    gasta más cuota. Con `start_date`, Twelve Data devuelve hasta `outputsize`
+    barras (máx. 5000, ~20 años bursátiles). Si `desde` es None se piden las
+    últimas 5000 barras.
+
+    Devuelve columnas: simbolo, fecha, precio (ordenado por símbolo y fecha).
+    DataFrame vacío si no hay key o falla la llamada."""
     empty = pd.DataFrame([], columns=["simbolo", "fecha", "precio"])
     symbols = list(dict.fromkeys(symbols))
     if not api_key:
@@ -490,12 +878,15 @@ def fetch_historical_monthly_series(symbols: list[str], api_key: str | None,
     if not symbols:
         return empty
 
+    params = {"symbol": ",".join(symbols), "interval": "1day",
+              "outputsize": 5000, "apikey": api_key}
+    if desde is not None and pd.notna(desde):
+        params["start_date"] = pd.Timestamp(desde).strftime("%Y-%m-%d")
+
     resp = None
     try:
-        resp = requests.get(f"{TWELVE_DATA_BASE_URL}/time_series",
-                             params={"symbol": ",".join(symbols), "interval": "1month",
-                                     "outputsize": outputsize, "apikey": api_key},
-                             timeout=TWELVE_DATA_TIMEOUT)
+        resp = requests.get(f"{TWELVE_DATA_BASE_URL}/time_series", params=params,
+                            timeout=TWELVE_DATA_TIMEOUT)
         data = resp.json()
     except Exception as e:
         _log_twelve_data_error("time_series", resp, None, exc=e)
@@ -514,29 +905,32 @@ def fetch_historical_monthly_series(symbols: list[str], api_key: str | None,
             continue
         for bar in entry.get("values", []):
             try:
-                rows.append({"simbolo": symbol, "fecha": pd.Timestamp(bar["datetime"]),
+                rows.append({"simbolo": symbol, "fecha": pd.Timestamp(bar["datetime"]).normalize(),
                              "precio": float(bar["close"])})
             except (KeyError, ValueError) as e:
                 logger.warning("Twelve Data [time_series]: barra inválida para %s: %r (%s)", symbol, bar, e)
     if rows:
-        logger.info("Twelve Data [time_series]: %d barras mensuales obtenidas para %s",
+        logger.info("Twelve Data [time_series]: %d barras diarias obtenidas para %s",
                     len(rows), symbols)
-    return pd.DataFrame(rows, columns=["simbolo", "fecha", "precio"])
+    # Twelve Data entrega las barras de la más reciente a la más antigua.
+    return (pd.DataFrame(rows, columns=["simbolo", "fecha", "precio"])
+            .sort_values(["simbolo", "fecha"], kind="stable").reset_index(drop=True))
 
 
 # ------------------------------------------------------------------------------
 # SERIE DE PRECIOS POR CICLO (histórico + en vivo)
 # ------------------------------------------------------------------------------
 def _asof_price(historial: pd.DataFrame, ciclo: str) -> float | None:
-    """Último cierre mensual que cae DENTRO del ciclo (o antes).
+    """Último cierre diario ANTES del fin del ciclo (el día 17 del mes
+    siguiente): el del 16, o el del último día hábil anterior si el 16 cae en
+    fin de semana o festivo. En el ciclo en curso es el cierre más reciente,
+    que durante la sesión es el precio de hoy.
 
-    El corte es estricto contra el inicio del ciclo siguiente: con '<=' una
-    barra fechada el día 1 del mes siguiente entraría en este ciclo y le
-    pondría al ciclo el precio del mes que viene.
+    `historial` debe venir ordenado por fecha ascendente.
     """
     if historial.empty:
         return None
-    fin_ciclo = pd.Timestamp(ciclo) + pd.DateOffset(months=1)
+    _, fin_ciclo = _cycle_bounds(ciclo)
     candidatos = historial[historial["fecha"] < fin_ciclo]
     if candidatos.empty:
         return None
@@ -548,13 +942,13 @@ def build_variable_price_series(timeline_df: pd.DataFrame, ciclos: list[str],
                                  live_prices: dict[str, float],
                                  fallback_prices: dict[str, float] | None = None) -> pd.DataFrame:
     """Arma la serie de precio por ciclo para cada posición del ledger: usa el
-    cierre mensual histórico de Twelve Data que corresponde al ciclo cuando
-    está disponible, si no cae al último precio conocido del CSV; el último
-    ciclo se sobreescribe con el precio en vivo cuando hay uno.
+    cierre diario histórico de Twelve Data del último día hábil del ciclo
+    cuando está disponible, si no cae al último precio conocido del CSV; el
+    último ciclo se sobreescribe con el precio en vivo cuando hay uno.
 
     Los ciclos activos salen del timeline (no de la fecha de la primera
-    compra), así que una posición comprada a mitad de mes ya cuenta en el ciclo
-    en que se compró.
+    compra), así que una posición comprada a mitad de ciclo ya cuenta en el
+    ciclo en que se compró.
     """
     ciclos_sorted = sorted(ciclos)
     fallback_prices = fallback_prices or {}
@@ -563,7 +957,8 @@ def build_variable_price_series(timeline_df: pd.DataFrame, ciclos: list[str],
         return pd.DataFrame(rows, columns=["id_posicion", "ciclo", "precio"])
 
     for pos_id, tl in timeline_df.groupby("id_posicion"):
-        historial = historical_df[historical_df["simbolo"] == pos_id].sort_values("fecha")
+        historial = (historical_df[historical_df["simbolo"] == pos_id]
+                     .sort_values("fecha", kind="stable"))
         activos = [c for c in ciclos_sorted if c in set(tl["ciclo"])]
         for ciclo in activos:
             precio = _asof_price(historial, ciclo)
@@ -591,43 +986,17 @@ def build_fx_series(ciclos: list[str], live_rate: float | None) -> dict[str, flo
 # ------------------------------------------------------------------------------
 # CÓMPUTO POR CICLO
 # ------------------------------------------------------------------------------
-def _cycle_bounds(ciclo: str) -> tuple[pd.Timestamp, pd.Timestamp]:
-    inicio = pd.Timestamp(ciclo)
-    fin = inicio + pd.DateOffset(months=1)
-    return inicio, fin
-
-
-def compute_fixed_income_cycle_returns(fixed_df: pd.DataFrame, ciclos: list[str]) -> pd.DataFrame:
-    ciclos_sorted = sorted(ciclos)
-    out = pd.DataFrame({"ciclo": ciclos_sorted})
-    out["interes_renta_fija"] = 0.0
-    out["valor_fin_ciclo_fija"] = 0.0
-
-    for _, prod in fixed_df.iterrows():
-        r_m = (1 + prod["tea"]) ** (1 / 12) - 1
-        saldo = prod["capital_invertido"]
-        for i, ciclo in enumerate(ciclos_sorted):
-            inicio, fin = _cycle_bounds(ciclo)
-
-            if prod["fecha_apertura"] >= fin:
-                continue
-            if pd.notna(prod["fecha_vencimiento"]) and prod["fecha_vencimiento"] <= inicio:
-                continue
-
-            activo_desde = max(inicio, prod["fecha_apertura"])
-            activo_hasta = fin if pd.isna(prod["fecha_vencimiento"]) else min(fin, prod["fecha_vencimiento"])
-            if activo_hasta <= activo_desde:
-                continue
-
-            dias_activos = (activo_hasta - activo_desde).days
-            dias_ciclo = (fin - inicio).days
-            proporcion = dias_activos / dias_ciclo if dias_ciclo else 0.0
-
-            interes = saldo * r_m * proporcion
-            out.loc[out["ciclo"] == ciclo, "interes_renta_fija"] += interes
-            saldo += saldo * r_m * proporcion
-            out.loc[out["ciclo"] == ciclo, "valor_fin_ciclo_fija"] += saldo
-
+def compute_fixed_income_cycle_returns(fixed_timeline_df: pd.DataFrame, ciclos: list[str]) -> pd.DataFrame:
+    """Interés devengado y saldo de la renta fija por ciclo, sumando todos los
+    productos del timeline (ver build_fixed_timeline)."""
+    out = pd.DataFrame({"ciclo": sorted(ciclos)})
+    if fixed_timeline_df.empty:
+        out["interes_renta_fija"] = 0.0
+        out["valor_fin_ciclo_fija"] = 0.0
+        return out
+    por_ciclo = fixed_timeline_df.groupby("ciclo")[["interes", "saldo"]].sum()
+    out["interes_renta_fija"] = out["ciclo"].map(por_ciclo["interes"]).fillna(0.0)
+    out["valor_fin_ciclo_fija"] = out["ciclo"].map(por_ciclo["saldo"]).fillna(0.0)
     return out
 
 
@@ -690,7 +1059,7 @@ def compute_variable_cycle_returns(timeline_df: pd.DataFrame, price_df: pd.DataF
     return out
 
 
-def build_investment_cycle_summary(fixed_df: pd.DataFrame, timeline_df: pd.DataFrame,
+def build_investment_cycle_summary(fixed_timeline_df: pd.DataFrame, timeline_df: pd.DataFrame,
                                     price_df: pd.DataFrame, ciclos: list[str],
                                     fx_by_cycle: dict[str, float] | None = None,
                                     cash_df: pd.DataFrame | None = None) -> pd.DataFrame:
@@ -698,7 +1067,7 @@ def build_investment_cycle_summary(fixed_df: pd.DataFrame, timeline_df: pd.DataF
     renta variable (USD) con el de renta fija (COP) en las columnas
     combinadas. Si no está disponible, las columnas combinadas excluyen la
     renta variable en vez de sumar montos en monedas distintas por error."""
-    fija = compute_fixed_income_cycle_returns(fixed_df, ciclos)
+    fija = compute_fixed_income_cycle_returns(fixed_timeline_df, ciclos)
     variable = compute_variable_cycle_returns(timeline_df, price_df, ciclos, cash_df)
 
     cycle_df = fija.merge(variable, on="ciclo", how="outer").fillna(0.0)

@@ -35,11 +35,12 @@ En Blob, la app espera el layout `azure://<container>/gold/<tabla>/...` (contene
 
 ### Inversiones
 
-La pestaña **Inversiones** lee sus posiciones desde un **Blob Storage aparte** del de gastos (`INVESTMENTS_CONTAINER`/`INVESTMENTS_PATH` en `dashboard.py`, por defecto `datalake/Dashboard_Finanzas_Personales`), en tres archivos CSV:
+La pestaña **Inversiones** lee sus posiciones desde un **Blob Storage aparte** del de gastos (`INVESTMENTS_CONTAINER`/`INVESTMENTS_PATH` en `dashboard.py`, por defecto `datalake/Dashboard_Finanzas_Personales`), en cuatro archivos CSV:
 
 | Archivo (Blob: `<container>/<path>/`) | Rol | Columnas |
 |---|---|---|
-| `Portafolio_Fijo.csv` (CDT / Bolsillos / Alcancías) | Estado actual | `Producto`, `Tipo`, `Entidad`, `Capital Invertido (COP)`, `TEA (%)`, `Moneda`, `Fecha Apertura`, `Fecha Vencimiento` (vacío si no aplica), `Notas` |
+| `Movimientos_Fijo.csv` (historial de CDT / Bolsillos / Alcancías) | **Fuente de verdad** de la renta fija | `Fecha`, `Producto` (llave contra `Portafolio_Fijo.csv`), `Tipo` (`Apertura`/`Aporte`/`Retiro`/`CambioTasa`/`Vencimiento`), `Monto (COP)` (magnitud; el signo lo da `Tipo`, 0 en `CambioTasa`), `TEA (%)` (obligatoria en `Apertura` y `CambioTasa`), `Notas` |
+| `Portafolio_Fijo.csv` (CDT / Bolsillos / Alcancías) | Foto del presente + control | `Producto`, `Tipo`, `Entidad`, `Capital Invertido (COP)`, `TEA (%)`, `Moneda`, `Fecha Apertura`, `Fecha Vencimiento` (vacío si no aplica), `Notas` |
 | `Transacciones.csv` (bitácora de la cuenta de bróker) | **Fuente de verdad** de la renta variable | `Fecha`, `Ticker` (vacío en movimientos de solo efectivo), `Tipo` (`Aporte`/`Compra`/`Venta`/`Retiro`/`Dividendo`), `Componente`, `Cantidad`, `Precio (USD)`, `Comision (USD)`, `Monto Total (USD)`, `Regla Disparada`, `Saldo Efectivo Resultante (USD)`, `Tesis Vinculada`, `Notas` |
 | `Portafolio_Activo.csv` (acciones / ETF) | Foto del presente + control | `Ticker`, `Nombre`, `Cantidad`, `Precio Entrada (USD)`, `Precio Actual (USD)`, `Costo Total (USD)`, `Fecha Entrada` (+ columnas del tracker de tesis que la app ignora: `Componente`, `Stop-Loss`, `Tesis Vinculada`, etc.) |
 
@@ -60,6 +61,33 @@ La identidad que debe cerrar siempre: `valor de mercado + efectivo − aportes n
 `Portafolio_Activo.csv` queda para los metadatos (nombre del activo, último precio conocido) y como **control de reconciliación**: en cada carga se comparan cantidad y costo base de las dos fuentes y, si divergen, la pestaña muestra una tabla con las diferencias en vez de reportar un número silenciosamente equivocado. Los dos archivos se mantienen a mano, así que desincronizarse es cuestión de tiempo.
 
 Si `Transacciones.csv` no está en el Blob, la app no se cae: avisa y calcula en **modo degradado** sobre la foto (histórico aproximado).
+
+### Renta fija: mismo criterio
+
+`Portafolio_Fijo.csv` tampoco puede representar un cambio en el tiempo: si a un bolsillo le entra un aporte o le cambian la TEA y se edita la fila, el valor nuevo se aplica desde la apertura y recalcula los intereses de ciclos ya cerrados. Por eso la renta fija se deriva de `Movimientos_Fijo.csv`:
+
+- Cada movimiento se aplica **en su fecha exacta**. El interés del ciclo se calcula por tramos de días, cada uno con el saldo y la TEA vigentes: `interés = saldo × r_mensual(TEA) × días_tramo / días_ciclo`, con `r_mensual = (1 + TEA)^(1/12) − 1`. Un aporte, un retiro o un cambio de tasa a mitad de ciclo solo afecta los días desde su fecha.
+- El interés se capitaliza al cierre de cada ciclo, y el capital aportado nunca cuenta como interés: `saldo_fin − saldo_inicio − flujo_neto = interés`.
+- Si un producto no tiene un `Vencimiento` en el historial, se cierra en la `Fecha Vencimiento` de la foto. Así un CDT no sigue rindiendo después de vencer aunque nadie anote el movimiento.
+- La tabla de detalle muestra **una fila por producto** (aunque tenga varios aportes), con capital neto, saldo con intereses y TEA vigente.
+- **Conciliación**: el capital neto (aportes − retiros) y la TEA vigente del historial se comparan contra `Capital Invertido (COP)` y `TEA (%)` de la foto. Si divergen, la pestaña muestra la tabla de diferencias. Los productos vencidos no se comparan.
+
+Ejemplo de `Movimientos_Fijo.csv`:
+
+```csv
+Fecha,Producto,Tipo,Monto (COP),TEA (%),Notas
+2026-07-01,BOL-001,Apertura,10000000,9.5,
+2026-12-05,BOL-001,Aporte,10000000,,
+2026-12-10,BOL-001,CambioTasa,0,9.0,
+```
+
+Sin `Movimientos_Fijo.csv`, la app avisa y cada fila de la foto se trata como una `Apertura`: es el cálculo de antes (capital y TEA de hoy desde la apertura).
+
+### Ciclos: del 17 al 16
+
+Un ciclo `YYYY-MM` va **del día 17 de ese mes al 16 del siguiente** en las tres fuentes: gastos (lo asigna el pipeline), `Transacciones.csv` y `Movimientos_Fijo.csv`. Un movimiento del 2026-11-16 cae en `2026-10`. La regla vive en `investments_data.cycle_of`. Al arrancar, la app comprueba que el `ciclo` de Gold siga ese corte y, si no, lo deja en el log.
+
+Los precios de Twelve Data son cierres **diarios** desde la primera operación, así que cada ciclo se valoriza con el cierre del día 16 (o del último día hábil antes del 17, si el 16 es fin de semana o festivo). En un ciclo en curso es el precio más reciente. Pedir barras diarias en vez de mensuales no gasta más cuota: Twelve Data cobra 1 crédito por símbolo, sin importar cuántas barras devuelva.
 
 `investments_data.py` normaliza todo a un esquema interno agnóstico de la fuente (pensado para poder reemplazar los CSV por tablas Gold reales sin tocar `dashboard.py`), y trae precios en vivo + la tasa USD/COP desde [Twelve Data](https://twelvedata.com/) (`/price`, `/exchange_rate`, `/time_series`). Si `TWELVE_DATA_API_KEY` no está seteada, o si Twelve Data cae, la app cae de vuelta al último precio guardado en el CSV — nunca rompe la pestaña.
 
@@ -113,8 +141,8 @@ streamlit run dashboard.py
 Mismo patrón que arriba, pero para la pestaña Inversiones (Blob separado del de gastos):
 
 ```bash
-# Local / prueba: carpeta con Portafolio_Fijo.csv, Portafolio_Activo.csv
-# y Transacciones.csv
+# Local / prueba: carpeta con Portafolio_Fijo.csv, Portafolio_Activo.csv,
+# Transacciones.csv y Movimientos_Fijo.csv (los dos últimos son opcionales)
 INVESTMENTS_LOCAL_PATH=./sample_investments
 
 # Producción (en vez de INVESTMENTS_LOCAL_PATH)
@@ -129,6 +157,16 @@ USD_COP_FALLBACK_RATE=4000
 ```
 
 `sample_investments/` está en `.gitignore` porque normalmente va a contener datos reales de portafolio — nunca se commitea.
+
+## Tests
+
+La lógica de inversiones (`investments_data.py`) no depende de Streamlit y tiene tests con `unittest` (librería estándar, no hay que instalar nada):
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Cubren el corte de ciclos, la renta fija por tramos (aportes, retiros, cambios de tasa, vencimientos, equivalencia con el cálculo anterior), la conciliación, el precio por ciclo y la identidad contable de la renta variable.
 
 ## Tema visual
 
@@ -172,7 +210,9 @@ Si volvés a ver este error después de tocar `packages.txt` o `dashboard.py`, h
 ```
 .
 ├── dashboard.py                 # app de Streamlit (UI + carga de datos de gastos)
-├── investments_data.py          # ledger de transacciones + normalización + Twelve Data (sin Streamlit)
+├── investments_data.py          # historiales de renta variable y fija + ciclos + Twelve Data (sin Streamlit)
+├── tests/
+│   └── test_investments_data.py # tests de investments_data.py (unittest)
 ├── requirements_dashboard.txt   # dependencias de Python
 ├── packages.txt                 # dependencias de sistema (apt) — ca-certificates para DuckDB+azure
 ├── .streamlit/

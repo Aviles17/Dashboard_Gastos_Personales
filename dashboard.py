@@ -65,6 +65,9 @@ INVESTMENTS_PATH = "Dashboard_Finanzas_Personales"
 # del libro Portafolio_Activo.ods. Es la FUENTE DE VERDAD de la renta variable
 # (ver investments_data.py); Portafolio_Activo.csv es solo la foto del presente.
 INVESTMENTS_TX_FILE = "Transacciones.csv"
+# Historial de renta fija (aperturas, aportes, retiros, cambios de tasa,
+# vencimientos): FUENTE DE VERDAD de la renta fija; Portafolio_Fijo.csv es la foto.
+INVESTMENTS_FIXED_MOV_FILE = "Movimientos_Fijo.csv"
 INV_CONN_STR = os.environ.get("AZURE_INVESTMENTS_CONNECTION_STRING") or _secret("AZURE_INVESTMENTS_CONNECTION_STRING")
 INVESTMENTS_LOCAL = os.environ.get("INVESTMENTS_LOCAL_PATH")   # modo prueba local
 TWELVE_DATA_API_KEY = os.environ.get("TWELVE_DATA_API_KEY") or _secret("TWELVE_DATA_API_KEY")
@@ -303,17 +306,15 @@ def freshness_badge(source, fetched_at, stale_after_min=15):
 # DATOS DE INVERSIONES  (CSV en Blob/local + precios en vivo de Twelve Data)
 # ------------------------------------------------------------------------------
 def _load_investment_sources():
-    """Devuelve (snapshot de renta variable, renta fija, ledger de
-    transacciones). El ledger es opcional: si falta, la app sigue funcionando
-    en modo degradado sobre el snapshot (ver load_investment_positions)."""
+    """Devuelve (snapshot de renta variable, snapshot de renta fija, ledger de
+    transacciones, historial de renta fija). Los dos historiales son
+    opcionales: si faltan, la app sigue funcionando en modo degradado sobre las
+    fotos (ver load_investment_positions)."""
     if INVESTMENTS_LOCAL:
         base = INVESTMENTS_LOCAL.rstrip("/")
-        var_raw = pd.read_csv(f"{base}/Portafolio_Activo.csv")
-        fija_raw = pd.read_csv(f"{base}/Portafolio_Fijo.csv")
-        try:
-            tx_raw = pd.read_csv(f"{base}/{INVESTMENTS_TX_FILE}")
-        except FileNotFoundError:
-            tx_raw = None
+        def leer(nombre):
+            return pd.read_csv(f"{base}/{nombre}")
+        faltante = FileNotFoundError
     else:
         con = duckdb.connect()
         con.execute("INSTALL azure; LOAD azure;")
@@ -326,30 +327,40 @@ def _load_investment_sources():
             );
         """)
         b = f"azure://{INVESTMENTS_CONTAINER}/{INVESTMENTS_PATH}"
-        var_raw = con.execute(f"SELECT * FROM read_csv_auto('{b}/Portafolio_Activo.csv')").df()
-        fija_raw = con.execute(f"SELECT * FROM read_csv_auto('{b}/Portafolio_Fijo.csv')").df()
+        def leer(nombre):
+            return con.execute(f"SELECT * FROM read_csv_auto('{b}/{nombre}')").df()
+        faltante = Exception
+
+    def leer_opcional(nombre):
         try:
-            tx_raw = con.execute(f"SELECT * FROM read_csv_auto('{b}/{INVESTMENTS_TX_FILE}')").df()
-        except Exception as e:
-            # Un ledger ausente no debe tumbar la pestaña: se avisa en la UI.
+            return leer(nombre)
+        except faltante as e:
+            # Un historial ausente no debe tumbar la pestaña: se avisa en la UI.
             logging.getLogger(__name__).warning(
-                "Ledger %s no disponible en el Blob (%s): se usa el snapshot",
-                INVESTMENTS_TX_FILE, e)
-            tx_raw = None
-    return var_raw, fija_raw, tx_raw
+                "%s no disponible (%s): se usa la foto en modo degradado", nombre, e)
+            return None
+
+    return (leer("Portafolio_Activo.csv"), leer("Portafolio_Fijo.csv"),
+            leer_opcional(INVESTMENTS_TX_FILE), leer_opcional(INVESTMENTS_FIXED_MOV_FILE))
 
 
 @st.cache_data(ttl=600, show_spinner="Cargando posiciones de inversión…")
 def load_investment_positions():
     """Arma el estado de inversiones. La renta variable se deriva del LEDGER de
-    transacciones cuando está disponible (cantidad y costo base reales ciclo a
-    ciclo, incluso con DCA y ventas parciales); el snapshot
-    `Portafolio_Activo.csv` aporta metadatos y sirve de control de
-    reconciliación. Sin ledger se cae al snapshot, que no permite reconstruir
-    el histórico."""
-    var_raw, fija_raw, tx_raw = _load_investment_sources()
-    fixed_df = investments_data.load_fixed_income(fija_raw)
+    transacciones y la renta fija del historial de movimientos cuando están
+    disponibles; las fotos (`Portafolio_Activo.csv` / `Portafolio_Fijo.csv`)
+    aportan metadatos y sirven de control de reconciliación. Sin historial se
+    cae a la foto, que no permite reconstruir el pasado."""
+    var_raw, fija_raw, tx_raw, mov_fijo_raw = _load_investment_sources()
+    fixed_snapshot_df = investments_data.load_fixed_income(fija_raw)
     snapshot_df = investments_data.load_variable_positions(var_raw)
+
+    if mov_fijo_raw is not None and not mov_fijo_raw.empty:
+        fixed_mov_df = investments_data.load_fixed_movements(mov_fijo_raw)
+        fijo_ledger = True
+    else:
+        fixed_mov_df = investments_data.fixed_movements_from_snapshot(fixed_snapshot_df)
+        fijo_ledger = False
 
     if tx_raw is not None and not tx_raw.empty:
         tx_df = investments_data.load_transactions(tx_raw)
@@ -361,11 +372,21 @@ def load_investment_positions():
         reconc_df = pd.DataFrame([], columns=["ticker", "campo", "ledger", "snapshot", "diferencia"])
 
     tickers = var_pos_df["ticker"].tolist()
-    historical_df = investments_data.fetch_historical_monthly_series(tickers, TWELVE_DATA_API_KEY)
+    # Cierres diarios desde la primera operación (con margen por si cae en fin
+    # de semana o festivo): el precio de cada ciclo es el del día 16.
+    primera = tx_df["fecha"].min() if tx_df is not None else var_pos_df["fecha_compra"].min()
+    desde = primera - pd.Timedelta(days=10) if pd.notna(primera) else None
+    historical_df = investments_data.fetch_historical_daily_series(tickers, TWELVE_DATA_API_KEY, desde)
     # timestamp del fetch real (no de cuándo se renderiza la página), para el
     # indicador de frescura de datos — None si no vinieron de Twelve Data.
     precios_fetched_at = datetime.now().astimezone() if not historical_df.empty else None
-    return fixed_df, var_pos_df, tx_df, snapshot_df, reconc_df, historical_df, precios_fetched_at
+    return {
+        "fixed_snapshot_df": fixed_snapshot_df, "fixed_mov_df": fixed_mov_df,
+        "fijo_ledger": fijo_ledger,
+        "var_pos_df": var_pos_df, "tx_df": tx_df, "snapshot_df": snapshot_df,
+        "reconc_df": reconc_df,
+        "historical_df": historical_df, "precios_fetched_at": precios_fetched_at,
+    }
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -375,9 +396,8 @@ def load_live_fx_rate():
     # cuota). Con 4 tickers, histórico (4 créditos) + precio en vivo (4
     # créditos más) ya deja sin margen el límite de 8 créditos/minuto del
     # plan gratuito para la tasa USD/COP. Por eso NO pedimos precio en vivo
-    # aparte: usamos la última barra del histórico mensual como "precio
-    # actual" (se actualiza con el precio de hoy mientras el mes está en
-    # curso) y reservamos el cupo para la tasa USD/COP, que sí se refresca
+    # aparte: usamos el último cierre del histórico diario como "precio
+    # actual" (durante la sesión es el precio de hoy) y reservamos el cupo para la tasa USD/COP, que sí se refresca
     # cada minuto.
     #
     # Aun así Twelve Data puede fallar (créditos agotados, red, etc.), y la
@@ -403,14 +423,31 @@ def load_live_fx_rate():
 
 @st.cache_data(ttl=600, show_spinner="Generando datos de inversión…")
 def load_investment_data(ciclos_all):
-    (fixed_df, var_pos_df, tx_df, snapshot_df, reconc_df,
-     historical_df, precios_fetched_at) = load_investment_positions()
+    p = load_investment_positions()
+    var_pos_df, tx_df = p["var_pos_df"], p["tx_df"]
+    historical_df, precios_fetched_at = p["historical_df"], p["precios_fetched_at"]
+    fixed_snapshot_df, fixed_mov_df = p["fixed_snapshot_df"], p["fixed_mov_df"]
     fx_rate, fx_source, fx_fetched_at = load_live_fx_rate()
 
-    # Los ciclos de inversión pueden adelantarse a los de gastos (una compra de
-    # este mes antes de que haya movimientos cargados en Gold): se unen para no
-    # perder transacciones recientes del histórico.
-    ciclos_inv = sorted(set(ciclos_all) | (set(tx_df["ciclo"]) if tx_df is not None else set()))
+    # Los ciclos de inversión pueden adelantarse (o empezar antes) que los de
+    # gastos: se unen con los de ambos historiales y se rellenan los huecos,
+    # porque un ciclo faltante es interés de renta fija que no se reporta.
+    ciclos_evento = (set(ciclos_all) | set(fixed_mov_df["ciclo"])
+                     | (set(tx_df["ciclo"]) if tx_df is not None else set()))
+    ciclos_inv = (investments_data.cycle_range(min(ciclos_evento), max(ciclos_evento))
+                  if ciclos_evento else [])
+
+    # Renta fija: timeline desde el historial (o desde la foto en modo
+    # degradado); el vencimiento de la foto cierra los productos cuyo historial
+    # no lo registra.
+    vencimientos = (fixed_snapshot_df.dropna(subset=["fecha_vencimiento"])
+                    .groupby("id_producto")["fecha_vencimiento"].max().to_dict())
+    fixed_timeline_df = investments_data.build_fixed_timeline(fixed_mov_df, ciclos_inv, vencimientos)
+    fixed_df = investments_data.derive_fixed_from_ledger(fixed_timeline_df, fixed_mov_df, fixed_snapshot_df)
+    if p["fijo_ledger"]:
+        reconc_fija = investments_data.reconcile_fixed(fixed_df, fixed_snapshot_df)
+    else:
+        reconc_fija = pd.DataFrame([], columns=["producto", "campo", "historial", "foto", "diferencia"])
 
     if tx_df is not None:
         timeline_df = investments_data.build_position_timeline(tx_df, ciclos_inv)
@@ -424,16 +461,18 @@ def load_investment_data(ciclos_all):
         timeline_df, ciclos_inv, historical_df, {}, fallback_prices)
     fx_by_cycle = investments_data.build_fx_series(ciclos_inv, fx_rate)
     cycle_df = investments_data.build_investment_cycle_summary(
-        fixed_df, timeline_df, var_price_df, ciclos_inv, fx_by_cycle, cash_df)
+        fixed_timeline_df, timeline_df, var_price_df, ciclos_inv, fx_by_cycle, cash_df)
     precios_en_vivo = not historical_df.empty
     meta = {
         "fx_rate": fx_rate, "fx_source": fx_source, "fx_fetched_at": fx_fetched_at,
         "precios_en_vivo": precios_en_vivo, "precios_fetched_at": precios_fetched_at,
         "ledger_disponible": tx_df is not None,
-        "reconciliacion": reconc_df,
+        "reconciliacion": p["reconc_df"],
         "n_transacciones": 0 if tx_df is None else len(tx_df),
+        "fijo_ledger_disponible": p["fijo_ledger"],
+        "reconciliacion_fija": reconc_fija,
     }
-    return fixed_df, var_pos_df, var_price_df, cycle_df, meta
+    return fixed_df, fixed_timeline_df, var_pos_df, var_price_df, cycle_df, meta
 
 
 # ------------------------------------------------------------------------------
@@ -453,27 +492,46 @@ data["categoria"] = data["categoria"].map(_strip_emoji)
 
 ciclos_all = sorted(data["ciclo"].unique())
 
+# Control: inversiones asume que el `ciclo` de Gold sigue el corte del día 17
+# (lo asigna el pipeline de gastos). Si no, la gráfica combinada mezclaría
+# rangos de fechas distintos bajo el mismo ciclo: se avisa en el log.
 try:
-    (inv_fixed_df, inv_var_pos_df, inv_var_price_df, inv_cycle_df, inv_meta) = load_investment_data(ciclos_all)
+    _ciclo_esperado = investments_data.assign_cycle(data["giorno"])
+    _difieren = data["ciclo"].astype(str) != _ciclo_esperado
+    if _difieren.any():
+        logging.getLogger(__name__).warning(
+            "Ciclos de gastos: %d de %d movimientos no siguen el corte del día %d "
+            "(ej. giorno=%s ciclo=%s, esperado %s)", int(_difieren.sum()), len(data),
+            investments_data.CYCLE_START_DAY, data.loc[_difieren, "giorno"].iloc[0],
+            data.loc[_difieren, "ciclo"].iloc[0], _ciclo_esperado[_difieren].iloc[0])
+except Exception as e:
+    logging.getLogger(__name__).warning("Ciclos de gastos: no se pudo validar el corte (%s)", e)
+
+try:
+    (inv_fixed_df, inv_fixed_timeline_df, inv_var_pos_df, inv_var_price_df,
+     inv_cycle_df, inv_meta) = load_investment_data(ciclos_all)
     inv_error = None
 except Exception as e:
     inv_error = str(e)
-    inv_fixed_df = pd.DataFrame(columns=["id_producto", "tipo_producto", "entidad",
-                                          "capital_invertido", "tea", "moneda",
-                                          "fecha_apertura", "fecha_vencimiento"])
+    inv_fixed_df = pd.DataFrame(columns=investments_data.FIXED_COLS)
+    inv_fixed_timeline_df = pd.DataFrame(columns=["id_producto", "ciclo", "capital", "saldo", "tea",
+                                                  "interes", "flujo_neto", "activo"])
     inv_var_pos_df = pd.DataFrame(columns=["id_posicion", "ticker", "nombre", "cantidad",
                                             "precio_compra", "costo_base", "precio_actual_csv",
                                             "moneda", "fecha_compra"])
     inv_var_price_df = pd.DataFrame(columns=["id_posicion", "ciclo", "precio"])
     inv_cycle_df = investments_data.build_investment_cycle_summary(
-        inv_fixed_df,
+        inv_fixed_timeline_df,
         pd.DataFrame(columns=["id_posicion", "ciclo", "cantidad", "costo_base", "flujo_neto"]),
         inv_var_price_df, ciclos_all, {}, None)
     inv_meta = {"fx_rate": None, "fx_source": None, "fx_fetched_at": None,
                 "precios_en_vivo": False, "precios_fetched_at": None,
                 "ledger_disponible": False, "n_transacciones": 0,
                 "reconciliacion": pd.DataFrame(
-                    columns=["ticker", "campo", "ledger", "snapshot", "diferencia"])}
+                    columns=["ticker", "campo", "ledger", "snapshot", "diferencia"]),
+                "fijo_ledger_disponible": False,
+                "reconciliacion_fija": pd.DataFrame(
+                    columns=["producto", "campo", "historial", "foto", "diferencia"])}
 
 inv_fx_rate = inv_meta["fx_rate"]
 inv_fx_source = inv_meta["fx_source"]
@@ -663,6 +721,12 @@ with tab_inversiones:
                 "`Portafolio_Activo.csv`, que asume que la cantidad de hoy se mantuvo "
                 "constante desde la primera compra. En posiciones armadas por DCA o con "
                 "ventas parciales, el histórico y el recaudo del mes quedan aproximados.")
+        if not inv_meta["fijo_ledger_disponible"]:
+            st.warning(
+                f"Falta `{INVESTMENTS_FIXED_MOV_FILE}` (historial de renta fija): el capital "
+                "y la TEA de `Portafolio_Fijo.csv` se aplican desde la fecha de apertura. "
+                "Si a un producto le cambiaste el capital o la tasa, los intereses de los "
+                "ciclos anteriores quedan recalculados con el valor de hoy.")
         if not TWELVE_DATA_API_KEY:
             st.info("`TWELVE_DATA_API_KEY` no está configurada: los precios y la tasa "
                     "USD/COP se muestran con el último valor guardado en el CSV, no en vivo.")
@@ -676,7 +740,15 @@ with tab_inversiones:
                 f"`{INVESTMENTS_TX_FILE}` y `Portafolio_Activo.csv` no cuadran. Las cifras "
                 "de abajo salen del historial de transacciones (fuente de verdad); revisá "
                 "si a alguno de los dos archivos le falta un movimiento.")
-            st.dataframe(reconc, use_container_width=True, hide_index=True)
+            st.dataframe(reconc.astype(str), use_container_width=True, hide_index=True)
+
+        reconc_fija = inv_meta["reconciliacion_fija"]
+        if not reconc_fija.empty:
+            st.warning(
+                f"`{INVESTMENTS_FIXED_MOV_FILE}` y `Portafolio_Fijo.csv` no cuadran. Las cifras "
+                "de renta fija salen del historial de movimientos (fuente de verdad); revisá "
+                "si a alguno de los dos archivos le falta un aporte, retiro o cambio de tasa.")
+            st.dataframe(reconc_fija.astype(str), use_container_width=True, hide_index=True)
 
     kpis = investments_data.summarize_investment_kpis(inv_cycle_df)
     rv = kpis["renta_variable"]
@@ -724,15 +796,19 @@ with tab_inversiones:
 
     if vista == "Renta fija":
 
-        tea_promedio = (inv_fixed_df["capital_invertido"] * inv_fixed_df["tea"]).sum() / capital_fija * 100 if capital_fija else 0
-        vencimientos = inv_fixed_df["fecha_vencimiento"].dropna()
+        # Solo productos vigentes: un vencido tiene capital 0 en el historial
+        # (no pesa en la TEA) y su fecha ya pasó (no es "próximo").
+        fija_activos = inv_fixed_df[inv_fixed_df["activo"].astype(bool)]
+        tea_promedio = (fija_activos["capital_invertido"] * fija_activos["tea"]).sum() / capital_fija * 100 if capital_fija else 0
+        vencimientos = fija_activos["fecha_vencimiento"].dropna()
+        vencimientos = vencimientos[vencimientos >= pd.Timestamp.today().normalize()]
         proximo_vencimiento = vencimientos.min().strftime("%d %b %Y") if not vencimientos.empty else "Sin vencimiento"
 
         f1, f2, f3 = st.columns(3, gap="medium")
         with f1:
             st.markdown(f'<div class="kpi"><div class="lbl">Capital</div>'
                         f'<div class="val">{sig_money(capital_fija)}</div>'
-                        f'<div class="sub">{len(inv_fixed_df)} productos</div></div>', unsafe_allow_html=True)
+                        f'<div class="sub">{len(fija_activos)} productos vigentes</div></div>', unsafe_allow_html=True)
         with f2:
             st.markdown(f'<div class="kpi"><div class="lbl">Recaudo</div>'
                         f'<div class="val pos">{sig_money(kpis["renta_fija"]["retorno_total"])}</div>'
@@ -761,24 +837,22 @@ with tab_inversiones:
 
         st.markdown("<br>", unsafe_allow_html=True)
 
+        # Una fila por producto (aunque tenga varios aportes), con su estado
+        # actual; el recaudo sale del mismo timeline que el KPI, así cuadran.
         detalle_fija = inv_fixed_df.copy()
-        # Mismos ciclos que el KPI de recaudo (inv_cycle_df), no solo los de
-        # gastos: si las inversiones van adelantadas, la tabla y el KPI cuadran.
-        ciclos_inv = inv_cycle_df["ciclo"].tolist()
-        detalle_fija["recaudo_a_la_fecha"] = detalle_fija["id_producto"].map(
-            lambda pid: investments_data.compute_fixed_income_cycle_returns(
-                inv_fixed_df[inv_fixed_df["id_producto"] == pid], ciclos_inv
-            )["interes_renta_fija"].sum()
-        )
+        recaudo_por_producto = inv_fixed_timeline_df.groupby("id_producto")["interes"].sum()
+        detalle_fija["recaudo_a_la_fecha"] = detalle_fija["id_producto"].map(recaudo_por_producto).fillna(0.0)
         detalle_fija["Capital"] = detalle_fija["capital_invertido"].map(sig_money)
-        detalle_fija["TEA"] = (detalle_fija["tea"] * 100).map(sig_pct)
+        detalle_fija["Saldo"] = detalle_fija["saldo"].map(sig_money)
+        detalle_fija["TEA vigente"] = (detalle_fija["tea"] * 100).map(sig_pct)
+        detalle_fija["Estado"] = detalle_fija["activo"].map({True: "Vigente", False: "Vencido"})
         detalle_fija["Recaudo a la fecha"] = detalle_fija["recaudo_a_la_fecha"].map(sig_money)
         detalle_fija = detalle_fija.rename(columns={
             "id_producto": "Producto", "tipo_producto": "Tipo", "entidad": "Entidad",
             "fecha_apertura": "Apertura", "fecha_vencimiento": "Vencimiento"})
         st.dataframe(
-            detalle_fija[["Producto", "Tipo", "Entidad", "Capital", "TEA", "Apertura",
-                          "Vencimiento", "Recaudo a la fecha"]],
+            detalle_fija[["Producto", "Tipo", "Entidad", "Capital", "Saldo", "TEA vigente",
+                          "Apertura", "Vencimiento", "Estado", "Recaudo a la fecha"]],
             use_container_width=True, hide_index=True)
 
     else:
